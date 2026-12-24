@@ -25,6 +25,9 @@ from . import resolve
 logger = get_extension_logger(__name__)
 
 ZKB_API = "https://zkillboard.com/api/"
+# The only fight columns a check writes. It works on a copy loaded before several slow requests, so
+# saving every column would undo a delete or an edit made meanwhile.
+LINKED_FIELDS = ["zkb_window_start", "zkb_window_end", "zkb_checked_at", "updated_at"]
 USER_AGENT = f"ffew-fightlog/{__version__} (+{__url__})"
 LAST_REQUEST_KEY = "fightlog-zkb-last-request"
 RETRY_AT_KEY = "fightlog-zkb-retry-at"
@@ -240,11 +243,13 @@ def link_fight(fight: Fight, now: datetime | None = None) -> int:
         fight.zkb_window_start = min(windows) if windows else None
         fight.zkb_window_end = max(windows) if windows else None
         fight.zkb_checked_at = now
+        fields = list(LINKED_FIELDS)
         if system_id and fight.system_source != Fight.SystemSource.MANUAL:
             system = resolve.solar_system(system_id)
             if system:
                 fight.system, fight.system_source = system, Fight.SystemSource.ZKB
-        fight.save()
+                fields += ["system", "system_source"]
+        fight.save(update_fields=fields)
     return new_links
 
 

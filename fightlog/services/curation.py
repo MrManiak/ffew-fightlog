@@ -26,6 +26,19 @@ from fightlog.models import (
 
 from .fights import bump_versions, queue_rebuilds, record_change
 
+# The only fight columns a merge writes to the survivor: a delete made meanwhile must stand.
+MERGED_FIELDS = [
+    "title",
+    "title_is_manual",
+    "notes",
+    "system",
+    "system_source",
+    "start_at",
+    "end_at",
+    "is_curated",
+    "updated_at",
+]
+
 
 def _side_for_order(fight: Fight, order: int, name: str | None = None) -> Side:
     side = fight.sides.filter(order=order).first()
@@ -87,7 +100,7 @@ def merge_fights(fights: list[Fight], user=None) -> Fight:
             FightRedirect.objects.update_or_create(old_id=other.pk, defaults={"fight": survivor})
             absorbed.append(other.pk)
             other.delete()
-        survivor.save()
+        survivor.save(update_fields=MERGED_FIELDS)
         record_change(survivor, user, FightChange.Action.MERGE, absorbed=absorbed)
         bump_versions([survivor.pk])
     queue_rebuilds([survivor.pk], countdown=2)

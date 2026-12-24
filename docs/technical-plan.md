@@ -144,7 +144,7 @@ class General(models.Model):
    - **Duplicates:**
      - An identical `sha256` adds a `CombatLogUpload` row and returns the existing log.
      - For the same `(listener, session_start)`, compare **raw bytes**:
-       - Stored copy is a prefix of the new one: replace it. Its engagements are deleted and re-ingested.
+       - Stored copy is a prefix of the new one: replace it. Its engagements stay until `process_log` replaces them.
        - New copy is a prefix of the stored one: no-op. The uploader is credited.
        - Anything else is a conflict, rejected with a message.
      - An append-only file copied mid-write is always a byte prefix of the later copy, so a partial last line is not a problem.
@@ -269,7 +269,7 @@ Added after v0.2.0. Only users with `curate_fights` can delete, restore or purge
   - answers 404 on its page and its JSON API for everyone but curators
   - can't be edited, merged, used as a move target or posted to Discord, and is not checked on zKillboard
   - is still rebuilt, so that it is current if it is restored
-- **Late logs.** In assignment (§4.4), deleted fights are only considered when no visible fight qualifies. The engagement then joins the deleted fight it shares the most pilots with. Deleted fights are never merged.
+- **Late logs.** In assignment (§4.4), deleted fights are only considered when no visible fight qualifies. The engagement then joins the deleted fight it shares the most pilots with. Deleted fights are never merged. A log without named pilots is placed by time alone, so there a deleted fight counts like a visible one, and the visible one wins a tie.
 - **Restoring** clears the four fields, writes a `restore` `FightChange` and queues `link_zkill`.
 - **Purging** runs in the daily `purge_expired_logs` task once `purge_after` has passed, or at once when a curator asks for it. It holds the fight's rebuild lock and the clustering lock, and inside one transaction:
   - deletes every log whose engagements all belong to this fight
@@ -278,7 +278,8 @@ Added after v0.2.0. Only users with `curate_fights` can delete, restore or purge
 
   A fight that is being rebuilt is skipped until the next run.
 - **Re-parsing** a log leaves out the events inside its `purged_ranges` before splitting it into engagements, so a purged fight can't come back from a shared log. A purged log that is uploaded again is a new log and creates the fight anew.
-- **Rebuilds** save only the columns they compute (`REBUILT_FIELDS`). A rebuild works on a copy of the fight loaded when it started, and saving every column would undo a delete or restore made while it ran.
+- **Staying deleted.** `process_log` replaces a log's engagements in one transaction under the clustering lock, so a purge never misses a log that is being parsed. An engagement that overlaps one the log had in a deleted fight goes back to that fight, unless it also overlaps one in a visible fight.
+- **Rebuilds** save only the columns they compute (`REBUILT_FIELDS`). A rebuild works on a copy of the fight loaded when it started, and saving every column would undo a delete or restore made while it ran. zKillboard checks (`LINKED_FIELDS`), merges (`MERGED_FIELDS`) and log processing (`PROCESSED_FIELDS`) do the same.
 
 ## 5. Analysis
 

@@ -101,7 +101,11 @@ def post_fight_to_discord(self, post_id: int) -> None:
     if post is None:
         return
     try:
-        discord.send(post)
+        if post.fight.is_deleted:  # deleted while the post was queued or waiting for a retry
+            post.status, post.error = DiscordPost.Status.FAILED, "The fight was deleted."
+            post.save(update_fields=["status", "error"])
+        else:
+            discord.send(post)
     except discord.DiscordRateLimited as ex:
         raise self.retry(countdown=int(ex.retry_after) + 1)
     except requests.RequestException as ex:

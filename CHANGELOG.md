@@ -15,7 +15,7 @@ The parser is unchanged (version 1), so no re-parse is needed. This version has 
   - Curators can tick *Show deleted* in the fight list to see deleted fights, open them, and restore them exactly as they were.
   - After 7 days the daily clean-up task deletes the fight for good, with its logs. The new setting `FIGHTLOG_DELETED_FIGHT_RETENTION_DAYS` changes how long that is. A curator can also delete a deleted fight for good right away.
   - A log that another fight also uses is kept, without the deleted fight's part. Re-parsing it does not bring the fight back.
-  - A log uploaded for a deleted fight joins it and stays hidden. *My logs* and the upload page say when a log is in a deleted fight.
+  - A log uploaded for a deleted fight joins it and stays hidden. So does a log that is re-parsed or replaced by a longer copy. *My logs* and the upload page say when a log is in a deleted fight.
 - The `curate_fights` permission is now labelled "Can edit and delete any fight, delete any log and manage allies".
 - **Damage to missiles is its own figure.** What smartbombs (or anything else) did to players' missiles in flight is shown on the fight page:
   - a *Dmg to missiles* column in the pilot tables
@@ -33,7 +33,8 @@ The parser is unchanged (version 1), so no re-parse is needed. This version has 
 
 - Every confirmation and error message was shown twice at the top of the page: once by Alliance Auth and once by the plugin.
 - On *My logs*, declining the "Delete this log for everyone?" confirmation left that log's *Delete* button dead until the page was reloaded.
-- Notes saved while a fight was being rebuilt could be lost when the rebuild finished. Rebuilds now save only what they compute.
+- Notes saved while a fight was being rebuilt or checked on zKillboard could be lost when that finished. Both now save only what they compute.
+- A longer copy of a log, or an exclusion, that came in while that log was being parsed was undone when the parse finished.
 - Lines switched off in the timeline's legend came back on whenever the chart was redrawn: on zooming, changing the perspective or bucket size, or toggling a log. They now stay off until switched back on or the page is reloaded.
 
 ## [0.2.0] - 2026-10-26

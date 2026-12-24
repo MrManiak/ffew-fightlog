@@ -15,11 +15,29 @@ from fightlog import app_settings
 from fightlog.analysis.engagements import engagements_for_log, pilot_keys
 from fightlog.analysis.store import BlobTooLarge
 from fightlog.catalog import load_catalog
+from fightlog.locks import cache_lock
 from fightlog.models import CombatLog, CombatLogUpload, Engagement, Fight
-from fightlog.parser import PARSER_VERSION, parse_filename, parse_log, read_header
+from fightlog.parser import PARSER_VERSION, ParsedLog, parse_filename, parse_log, read_header
 from fightlog.parser.reader import decode
 
 logger = get_extension_logger(__name__)
+
+# The only log columns processing writes. Parsing takes a while, so saving every column would undo
+# an exclusion, a purge's trimming or a longer copy that came in meanwhile.
+PROCESSED_FIELDS = [
+    "listener_name",
+    "first_event_at",
+    "last_event_at",
+    "status",
+    "status_message",
+    "purge_after",
+    "parser_version",
+    "combat_lines",
+    "matched_lines",
+    "warnings",
+    "context",
+    "label_template",
+]
 
 
 @dataclass
@@ -83,13 +101,13 @@ def accept_upload(user, filename: str, data: bytes) -> UploadResult:
         stored = same.raw_bytes()
         if data.startswith(stored):
             with transaction.atomic():
-                detach_log(same)
+                # Its engagements stay until process_log swaps them: they say which fights it is in.
                 same.raw_gz = gzip.compress(data)
                 same.raw_size = len(data)
                 same.sha256 = sha
                 same.status = CombatLog.Status.PENDING
                 same.status_message = ""
-                same.save()
+                same.save(update_fields=["raw_gz", "raw_size", "sha256", "status", "status_message"])
                 CombatLogUpload.objects.get_or_create(
                     log=same, user=user, defaults={"original_filename": filename[:255]}
                 )
@@ -131,11 +149,8 @@ def detach_log(log: CombatLog) -> set[int]:
 
 def process_log(log: CombatLog) -> set[int]:
     """Parse a log into engagements and assign them to fights. Returns affected fight IDs."""
-    from fightlog.services.clustering import assign_log_engagements
-
-    affected = detach_log(log) if log.engagements.exists() else set()
-    log.status = CombatLog.Status.PARSING
-    log.save(update_fields=["status"])
+    if not CombatLog.objects.filter(pk=log.pk).update(status=CombatLog.Status.PARSING):
+        return set()  # deleted before its turn came
     parsed = parse_log(log.raw_bytes(), load_catalog())
     log.parser_version = PARSER_VERSION
     log.combat_lines = parsed.combat_lines
@@ -147,10 +162,30 @@ def process_log(log: CombatLog) -> set[int]:
     log.last_event_at = _dt(parsed.last_event_t)
     if parsed.listener:
         log.listener_name = parsed.listener[:100]
+    # Swap the engagements in one step under the clustering lock, which a purge holds too. A log is
+    # then never seen outside its fights, so a purge can't miss it.
+    with cache_lock("clustering", timeout=300), transaction.atomic():
+        current = CombatLog.objects.select_for_update().defer("raw_gz").filter(pk=log.pk).first()
+        if current is None:
+            return set()  # deleted or purged while it was parsed
+        if current.sha256 == log.sha256:
+            log.purged_ranges = current.purged_ranges
+            return _store_parsed(log, parsed)
+        log.refresh_from_db()
+    # A longer copy came in while the shorter one was parsed, and its own task may have been dropped.
+    return process_log(log)
+
+
+def _store_parsed(log: CombatLog, parsed: ParsedLog) -> set[int]:
+    """Replace a log's engagements with freshly parsed ones. The caller holds the clustering lock."""
+    from fightlog.services.clustering import assign_log_engagements
+
+    previous = list(log.engagements.exclude(fight__isnull=True).select_related("fight").defer("store"))
+    affected = detach_log(log)
     if not parsed.is_english:
         log.status = CombatLog.Status.REJECTED
         log.status_message = "This log isn't in English. Set the client language to English to upload logs."
-        log.save()
+        log.save(update_fields=PROCESSED_FIELDS)
         return affected
     stores = engagements_for_log(
         parsed,
@@ -163,7 +198,7 @@ def process_log(log: CombatLog) -> set[int]:
         log.status = CombatLog.Status.NO_PVP
         log.status_message = "No PvP found."
         log.purge_after = timezone.now() + timedelta(days=app_settings.FIGHTLOG_NO_PVP_RETENTION_DAYS)
-        log.save()
+        log.save(update_fields=PROCESSED_FIELDS)
         return affected
     try:
         for store in stores:
@@ -179,13 +214,13 @@ def process_log(log: CombatLog) -> set[int]:
         log.engagements.all().delete()
         log.status = CombatLog.Status.FAILED
         log.status_message = str(ex)[:255]
-        log.save()
+        log.save(update_fields=PROCESSED_FIELDS)
         return affected
     log.status = CombatLog.Status.PARSED
     log.status_message = ""
     log.purge_after = None
-    log.save()
-    affected |= assign_log_engagements(log)
+    log.save(update_fields=PROCESSED_FIELDS)
+    affected |= assign_log_engagements(log, previous)
     return affected
 
 
