@@ -1,14 +1,13 @@
 """Who was "Unknown Loki"? (technical plan §5.2, ship-type-only actors).
 
-In order:
-1. peer-log match: dedupe matched the event against the sender's own log
-2. elimination: exactly one pilot on the implied side flew that hull, and no logged
+Per event, dedupe already named every row that another log could tell about. This module
+decides about the rows of a label that nobody else could name, in order:
+1. elimination: exactly one pilot on the implied side flew that hull, and no logged
    pilot who could have sent it shows the matching event in their own log
-3. otherwise the actor stays unattributed
-Curator overrides win over all of these.
+2. otherwise the actor stays unattributed
+A curator's choice for the label wins over both.
 """
 
-from collections import Counter
 from dataclasses import dataclass
 
 from .hulls import HullTimeline
@@ -23,6 +22,7 @@ class ShipOnlyActor:
     ship: str
     times: list[int]
     listener_key: str  # the log's listener, who the actor interacted with
+    tickers: frozenset = frozenset()  # corporation and alliance, if the label shows them
 
 
 def parse_ship_only_key(key: str) -> tuple[int, str, str] | None:
@@ -37,12 +37,12 @@ def parse_ship_only_key(key: str) -> tuple[int, str, str] | None:
 
 def attribute(
     actors: list[ShipOnlyActor],
-    peer_matches: dict[str, Counter],
     side_of: dict[str, int | None],
     pilots: set[str],
     hulls: HullTimeline,
     log_windows: dict[str, tuple[int, int]],
     overrides: dict[str, str] | None = None,
+    tickers: dict[str, set[str]] | None = None,
 ) -> dict[str, tuple[str, str]]:
     """Map ship-only key → (pilot key, source)."""
     overrides = overrides or {}
@@ -50,11 +50,6 @@ def attribute(
     for actor in actors:
         if actor.key in overrides:
             result[actor.key] = (overrides[actor.key], "manual")
-            continue
-        matches = peer_matches.get(actor.key)
-        if matches:
-            pilot, _ = matches.most_common(1)[0]
-            result[actor.key] = (pilot, "peer_log")
             continue
         listener_side = side_of.get(actor.listener_key)
         if listener_side is None or actor.polarity not in (FRIENDLY_ACT, HOSTILE_ACT):
@@ -66,20 +61,26 @@ def attribute(
             side = side_of.get(pilot)
             if side is None:
                 continue
+            flown_for = (tickers or {}).get(pilot)
+            if actor.tickers and flown_for and actor.tickers.isdisjoint(flown_for):
+                continue
             if actor.polarity == FRIENDLY_ACT and side != listener_side:
                 continue
             if actor.polarity == HOSTILE_ACT and side == listener_side:
                 continue
-            if not hulls.flew(pilot, actor.ship):
+            unnamed = pilot in log_windows and not hulls.known(pilot)  # a listener's own log doesn't tell their hull
+            if not unnamed and not hulls.flew(pilot, actor.ship):
                 continue
             if not all(hulls.compatible(pilot, actor.ship, t) for t in actor.times[:: max(1, len(actor.times) // 20)]):
                 continue
             window = log_windows.get(pilot)
-            if window and any(window[0] <= t <= window[1] for t in actor.times):
-                # This pilot uploaded a log covering the event; had they sent it,
-                # dedupe would have matched it against their own log.
+            covered = [bool(window) and window[0] <= t <= window[1] for t in actor.times]
+            if all(covered):
+                # This pilot uploaded a log covering the events; had they sent them,
+                # dedupe would have matched them against their own log.
                 continue
-            candidates.append(pilot)
-        if len(candidates) == 1:
-            result[actor.key] = (candidates[0], "elimination")
+            # With a log of only part of the events, or an unknown hull, they could be one of several senders.
+            candidates.append((pilot, not unnamed and not any(covered)))
+        if len(candidates) == 1 and candidates[0][1]:
+            result[actor.key] = (candidates[0][0], "elimination")
     return result

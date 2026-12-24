@@ -96,7 +96,7 @@ def default_active_logs(fight: Fight) -> set[int]:
 
 def parse_logs_param(fight: Fight, value: str | None) -> set[int]:
     all_logs = {log.pk for log in fight_logs(fight)}
-    if not value:
+    if value is None:
         return default_active_logs(fight)
     wanted = set()
     for part in value.split(","):

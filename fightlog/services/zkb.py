@@ -1,8 +1,11 @@
 """zKillboard linking (technical plan §6)."""
 
+import hashlib
+import json
 import math
 import time
-from collections import Counter
+from collections import Counter, defaultdict
+from collections.abc import Callable
 from datetime import datetime, timedelta
 from datetime import timezone as dt_timezone
 
@@ -10,6 +13,7 @@ import requests
 
 from django.core.cache import cache
 from django.db import transaction
+from django.db.models import F, Q
 from django.utils import timezone
 from django.utils.dateparse import parse_datetime
 
@@ -18,19 +22,21 @@ from allianceauth.services.hooks import get_extension_logger
 from fightlog import __url__, __version__, app_settings
 from fightlog.catalog import load_catalog
 from fightlog.locks import cache_lock
-from fightlog.models import Fight, FightKillmail, Killmail, Participant
+from fightlog.models import Engagement, Fight, FightChange, FightKillmail, FightRedirect, Killmail, Participant
 
 from . import resolve
+from .fights import bump_versions, queue_rebuilds
 
 logger = get_extension_logger(__name__)
 
 ZKB_API = "https://zkillboard.com/api/"
 # The only fight columns a check writes. It works on a copy loaded before several slow requests, so
 # saving every column would undo a delete or an edit made meanwhile.
-LINKED_FIELDS = ["zkb_window_start", "zkb_window_end", "zkb_checked_at", "updated_at"]
+LINKED_FIELDS = ["zkb_window_start", "zkb_window_end", "zkb_checked_at", "zkb_coverage", "updated_at"]
 USER_AGENT = f"ffew-fightlog/{__version__} (+{__url__})"
 LAST_REQUEST_KEY = "fightlog-zkb-last-request"
 RETRY_AT_KEY = "fightlog-zkb-retry-at"
+CHECKING = "checking"  # the coverage while a check runs
 PAGE_SIZE = 200
 MAX_PAGES = 5
 CORE_BEFORE = timedelta(minutes=2)
@@ -211,22 +217,224 @@ def _in_fight(km: dict, fight: Fight, system_id: int, participant_ids: set[int])
     )
 
 
+def coverage(fight: Fight) -> str:
+    """Fingerprint of the logs in a fight and the stretch each one covers.
+
+    Not of its pilots: the kills a check links add some, so every check would ask for another one.
+    """
+    spans = fight.engagements.values_list("log_id", "start_at", "end_at")
+    rows = sorted([log_id, int(start.timestamp()), int(end.timestamp())] for log_id, start, end in spans)
+    return hashlib.sha1(json.dumps(rows).encode()).hexdigest()
+
+
+def is_covered(fight: Fight, since: datetime | None = None) -> bool:
+    """Whether a finished check went by the logs the fight has now, and was started after ``since`` if given."""
+    checked = Fight.objects.filter(pk=fight.pk, zkb_checked_at__isnull=False, zkb_coverage=coverage(fight))
+    if since:
+        checked = checked.filter(zkb_checked_at__gt=since)
+    return checked.exists()
+
+
+def _coverage_at_start(fight: Fight) -> str:
+    """What a check that starts now covers. Blank while a rebuild is due: the pilots are then older than the logs."""
+    logs = coverage(fight)  # read first, so that a log added in between counts as not covered
+    is_built = Fight.objects.filter(pk=fight.pk, built_version__gte=F("data_version")).exists()
+    return logs if is_built else ""
+
+
+def _log_spans(fight_ids) -> dict[int, list[tuple[datetime, datetime]]]:
+    """The stretches of log per fight, straight from the logs. A merged fight can have gaps between them.
+
+    A fight's own start and end move by the clock offsets each rebuild estimates. Two fights that
+    decide at different times whose a kill is would then not always agree.
+    """
+    spans = defaultdict(list)
+    rows = Engagement.objects.filter(fight__in=fight_ids).values_list("fight", "start_at", "end_at")
+    for fight_id, start, end in rows:
+        spans[fight_id].append((start, end))
+    return dict(spans)
+
+
+def _split_halves(fight: Fight) -> set[int]:
+    """The fights split off this one, or that it was split off from, however many splits and merges away."""
+    found, todo = {fight.pk}, {fight.pk}
+    while todo:
+        splits = FightChange.objects.filter(fight__in=todo, action=FightChange.Action.SPLIT)
+        todo = {d.get("new_fight") or d.get("from_fight") for d in splits.values_list("details", flat=True)}
+        todo |= set(FightRedirect.objects.filter(old_id__in=todo - {None}).values_list("fight", flat=True))
+        todo -= found | {None}
+        found |= todo
+    return found - {fight.pk}
+
+
+def _closeness(when: datetime, spans: list[tuple[datetime, datetime]]) -> tuple[int, timedelta]:
+    """Smaller is closer: during a stretch of log, best a short one, then inside its core window, then by the time
+    in between."""
+
+    def to(start: datetime, end: datetime) -> tuple[int, timedelta]:
+        apart = max(start - when, when - end, timedelta())
+        if not apart:
+            return 0, end - start
+        return (1 if start - CORE_BEFORE <= when <= end + CORE_AFTER else 2), apart
+
+    return min(to(*span) for span in spans)
+
+
+def _named_in_logs(fight_ids) -> dict[int, set[int]]:
+    """The characters that each fight's own logs name. Its participants include those only its kills show."""
+    keys, found = defaultdict(set), defaultdict(set)
+    rows = Engagement.objects.filter(fight__in=fight_ids).values_list("fight", "actor_keys", "log__listener_name")
+    for fight_id, actor_keys, listener in rows:
+        keys[fight_id].update(actor_keys or [], [f"p:{listener}"])
+    pilots = Participant.objects.filter(fight__in=fight_ids, character_id__isnull=False)
+    for fight_id, key, character_id in pilots.values_list("fight", "key", "character_id"):
+        if key in keys[fight_id]:
+            found[fight_id].add(character_id)
+    return found
+
+
+def _pilots_on(killmail_ids) -> dict[int, set[int]]:
+    rows = Killmail.objects.filter(pk__in=killmail_ids).values_list("pk", "victim_character_id", "attackers")
+    return {pk: {victim, *(a.get("character_id") for a in attackers)} - {None} for pk, victim, attackers in rows}
+
+
+def kills_of_others(fight: Fight) -> Callable[[int, datetime, str], bool]:
+    """A test, by killmail ID, time and role here, for the kills that belong to another fight instead of this one.
+
+    Several fights can come from the same logs: the halves of a split, or two fights of one evening.
+    A kill that isn't during this fight belongs to such another fight if that one has it and is closer
+    to it. Where that fight only has it as related, it counts nowhere else, so it stays here too.
+    Halves of a split share no related kills either. Deleted fights count like the others, or their
+    kills would move to the fight that is left.
+    """
+    halves = _split_halves(fight)
+    same_logs = Engagement.objects.filter(log__in=fight.engagements.values("log")).values_list("fight", flat=True)
+    spans = _log_spans({fight.pk, *halves, *same_logs} - {None})
+    own = spans.pop(fight.pk, None)
+    links = FightKillmail.objects.filter(Q(role=FightKillmail.Role.CORE) | Q(fight__in=halves), fight__in=list(spans))
+    holders = defaultdict(list)
+    for other, killmail_id, role in links.values_list("fight_id", "killmail_id", "role"):
+        holders[killmail_id].append((other, role))
+    pilots, named = _pilots_on(list(holders)), _named_in_logs([fight.pk, *spans])
+
+    def is_theirs(killmail_id: int, when: datetime, role: str) -> bool:
+        ours = _closeness(when, own) if own else (0, timedelta())
+        # A half that only has it as related doesn't count it, so a core kill stays here.
+        others = [pk for pk, theirs in holders.get(killmail_id, []) if theirs in (FightKillmail.Role.CORE, role)]
+        knows = {pk: len(pilots.get(killmail_id, set()) & named[pk]) > 1 for pk in (fight.pk, *others)}
+        for pk in others:
+            if pk not in halves and knows[pk] != knows[fight.pk]:
+                # One of the two only shares the system and one pilot with the kill, whatever the time says.
+                if knows[pk]:
+                    return True
+            elif (ours[0] or pk in halves) and (*_closeness(when, spans[pk]), pk) < (*ours, fight.pk):
+                return True
+        return False
+
+    return is_theirs
+
+
+def _hand_back(fight: Fight, killmail_ids: list[int]) -> None:
+    """Have the fights around checked again for kills that stopped counting here, if they count nowhere else.
+
+    One of them may have given such a kill to this fight, and would not ask for it again by itself.
+    """
+    counted = FightKillmail.objects.filter(role=FightKillmail.Role.CORE).values("killmail")
+    times = list(Killmail.objects.filter(pk__in=killmail_ids).exclude(pk__in=counted).values_list("time", flat=True))
+    if not times:
+        return
+    logs = fight.engagements.values("log")
+    same_logs = Engagement.objects.filter(log__in=logs).values_list("fight", flat=True)
+    spans = _log_spans({*_split_halves(fight), *same_logs} - {None, fight.pk})
+    near = [pk for pk, stretches in spans.items() if any(_closeness(when, stretches)[0] < 2 for when in times)]
+    Fight.objects.filter(pk__in=near).update(zkb_coverage="")
+    bump_versions(near)
+    queue_rebuilds(near, countdown=2)
+
+
+def fights_with_kills_of(fight: Fight) -> list[int]:
+    """The fights that still have a kill of this fight although it is no longer theirs. A rebuild drops it."""
+    shared = defaultdict(list)
+    links = FightKillmail.objects.filter(killmail__fight_links__fight=fight).exclude(fight=fight)
+    for other, *kill in links.values_list("fight", "killmail_id", "killmail__time", "role"):
+        shared[other].append(kill)
+    out = []
+    for other in Fight.objects.filter(pk__in=list(shared)):
+        is_theirs = kills_of_others(other)
+        if any(is_theirs(*kill) for kill in shared[other.pk]):
+            out.append(other.pk)
+    return out
+
+
+def _related_reach(first: datetime, last: datetime, related: list[datetime]) -> tuple[datetime, datetime]:
+    """How far out select_kills takes related kills: a margin past the core window, which each of them widens."""
+    rounds, minutes = app_settings.FIGHTLOG_ZKB_EXPANSION_ROUNDS, app_settings.FIGHTLOG_ZKB_EXPANSION_MINUTES
+    margin = timedelta(minutes=minutes if rounds else 0)
+    for when in sorted(related, reverse=True):
+        if first - margin <= when:
+            first = min(first, when)
+    for when in sorted(related):
+        if when <= last + margin:
+            last = max(last, when)
+    return first - margin, last + margin
+
+
+def drop_stray_kills(fight: Fight) -> None:
+    """Unlink the kills that are no longer this fight's, after a split or when it lost logs.
+
+    Only their time counts. That a check didn't return a kill says nothing: its queries are capped.
+    """
+    spans = _log_spans([fight.pk]).get(fight.pk)
+    if spans is None:
+        return
+    is_theirs = kills_of_others(fight)
+    links = list(fight.fight_killmails.values_list("pk", "killmail_id", "killmail__time", "role"))
+    stray, ours = [], []
+    for pk, killmail_id, when, role in links:
+        if is_theirs(killmail_id, when, role):
+            stray.append(pk)
+        else:
+            ours.append((pk, when, role))
+    # The check went by the fight's start and end, which are off from the logs by their clock offsets.
+    slack = timedelta(seconds=app_settings.FIGHTLOG_CLOCK_OFFSET_SEARCH_SECONDS)
+    first = min(start for start, _ in spans) - CORE_BEFORE - slack
+    last = max(end for _, end in spans) + CORE_AFTER + slack
+    reach = _related_reach(first, last, [when for _, when, role in ours if role == FightKillmail.Role.RELATED])
+    stray += [pk for pk, when, _ in ours if not reach[0] <= when <= reach[1]]
+    outside = [pk for pk, when, _ in ours if not first <= when <= last]
+    with transaction.atomic():
+        fight.fight_killmails.filter(pk__in=stray).delete()
+        fight.fight_killmails.filter(pk__in=outside).update(role=FightKillmail.Role.RELATED)
+        let_go = {*stray, *outside}
+        _hand_back(fight, [kid for pk, kid, _, role in links if pk in let_go and role == FightKillmail.Role.CORE])
+
+
 def link_fight(fight: Fight, now: datetime | None = None) -> int:
-    """Find and store this fight's killmails. Returns the number of new links."""
+    """Find and store this fight's killmails. Returns how many links are new or changed their role."""
     now = now or timezone.now()
+    covered = _coverage_at_start(fight)
+    Fight.objects.filter(pk=fight.pk).update(zkb_coverage=CHECKING)
     participant_ids = set(fight.participants.exclude(character_id__isnull=True).values_list("character_id", flat=True))
     kms: dict[int, dict] = {}
     for entity, entity_id in _seed_entities(fight):
         for km in fetch_entity_kills(entity, entity_id, fight.start_at, now):
             if km.get("killmail_id"):
                 kms[km["killmail_id"]] = km
-    core, related, system_id = select_kills(list(kms.values()), participant_ids, fight.start_at, fight.end_at)
+    is_theirs = kills_of_others(fight)
+    as_core, as_related = FightKillmail.Role.CORE, FightKillmail.Role.RELATED
+    candidates = [km for kid, km in kms.items() if _km_time(km) and not is_theirs(kid, _km_time(km), as_core)]
+    core, related, system_id = select_kills(candidates, participant_ids, fight.start_at, fight.end_at)
+    related = {kid: km for kid, km in related.items() if not is_theirs(kid, _km_time(km), as_related)}
     if system_id:
+        # The pilots on these kills took part too. A recheck would know them, but an old fight gets none.
+        known_ids = participant_ids.union(*(_characters(km) for km in core.values()))
         for km in fetch_system_kills(system_id, fight.start_at, now):
             kid = km.get("killmail_id")
-            if kid and kid not in core and kid not in related and _in_fight(km, fight, system_id, participant_ids):
+            if not kid or kid in core or kid in related or not _in_fight(km, fight, system_id, known_ids):
+                continue
+            if not is_theirs(kid, _km_time(km), as_core):
                 core[kid] = km
-    new_links = 0
+    changed, let_go = 0, []
     with transaction.atomic():
         existing = set(fight.fight_killmails.values_list("killmail_id", flat=True))
         for role, group in (("core", core), ("related", related)):
@@ -238,11 +446,16 @@ def link_fight(fight: Fight, now: datetime | None = None) -> int:
                 if not created and link.role != role:
                     link.role = role
                     link.save(update_fields=["role"])
-                new_links += int(created and kid not in existing)
+                    changed += 1
+                    let_go += [kid] if role == "related" else []
+                changed += int(created and kid not in existing)
         windows = [_km_time(km) for km in list(core.values()) + list(related.values())]
         fight.zkb_window_start = min(windows) if windows else None
         fight.zkb_window_end = max(windows) if windows else None
         fight.zkb_checked_at = now
+        # Blank by now if another fight gave a kill back meanwhile: this check still went by the old state.
+        is_current = Fight.objects.select_for_update().filter(pk=fight.pk, zkb_coverage=CHECKING).exists()
+        fight.zkb_coverage = covered if is_current else ""
         fields = list(LINKED_FIELDS)
         if system_id and fight.system_source != Fight.SystemSource.MANUAL:
             system = resolve.solar_system(system_id)
@@ -250,7 +463,8 @@ def link_fight(fight: Fight, now: datetime | None = None) -> int:
                 fight.system, fight.system_source = system, Fight.SystemSource.ZKB
                 fields += ["system", "system_source"]
         fight.save(update_fields=fields)
-    return new_links
+        _hand_back(fight, let_go)
+    return changed
 
 
 def epoch_to_dt(epoch: int) -> datetime:

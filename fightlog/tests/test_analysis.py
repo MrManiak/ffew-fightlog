@@ -8,7 +8,7 @@ from unittest import TestCase
 
 from fightlog.analysis.aggregate import Perspective, aggregate, drilldown, pilot_breakdown
 from fightlog.analysis.attribution import ShipOnlyActor, attribute, parse_ship_only_key
-from fightlog.analysis.dedupe import assign_dup_groups
+from fightlog.analysis.dedupe import MAX_SWAPS, _pair_up, assign_dup_groups
 from fightlog.analysis.engagements import build_store, is_pvp, pilot_keys, split_engagements
 from fightlog.analysis.hulls import HullTimeline
 from fightlog.analysis.identity import FRIENDLY_ACT, HOSTILE_ACT, actor_dict, actor_key, display_name, polarity
@@ -62,6 +62,19 @@ class StoreTest(TestCase):
         self.assertEqual(decoded.module_name(0), "Gun")
         self.assertIsNone(decoded.module_name(-1))
         self.assertEqual(len(decoded.slice(1, 2)), 1)
+
+    def test_entries_with_another_label_are_the_same_actor(self):
+        store = EventStore()
+        loki = {"key": "p:A", "kind": "pilot", "name": "A", "raw": "A[X](Loki)"}
+        first, other = store.actor_id(loki), store.labelled_actor_id(loki, "Loki")
+        self.assertEqual(store.actors[other], {**loki, "raw": "Loki"})
+        self.assertEqual(store.labelled_actor_id(store.actors[other], "Loki"), other)
+        self.assertEqual(store.labelled_actor_id(loki, "A[X](Loki)"), first)
+        self.assertEqual(store.actors[store.labelled_actor_id(loki, None)]["raw"], "")
+        store.append(t=1, src=other, tgt=first)
+        for copy in (store, EventStore.decode(store.encode()), store.slice(0, 1)):
+            self.assertEqual(copy.actor_id({"key": "p:A"}), first)
+            self.assertEqual(copy.actors[copy.column("src")[0]]["raw"], "Loki")
 
     def test_blob_limit(self):
         store = EventStore()
@@ -178,15 +191,143 @@ class DedupeTest(TestCase):
         hulls = HullTimeline()
         hulls.add("p:A", "Loki", 0, 500, "peer_log")
         hulls.add("p:B", "Sleipnir", 0, 500, "peer_log")
-        groups, attributions = assign_dup_groups(store, {1: "p:A", 2: "p:B", 3: "p:C"}, hulls, 2)
+        groups = assign_dup_groups(store, {1: "p:A", 2: "p:B", 3: "p:C"}, hulls, 2)
         dup = list(store.column("dup_group"))
         self.assertEqual(dup[0], dup[1])
         self.assertEqual(dup[2], dup[3])
         self.assertTrue(dup[4] == dup[5] == dup[6] >= 0)
         self.assertEqual(dup[7], -1)
-        self.assertEqual(attributions["s:2:friendly_act:Loki"]["p:A"], 1)
-        self.assertEqual(attributions["s:1:observed:Sleipnir"]["p:B"], 1)
-        self.assertGreaterEqual(groups, 3)
+        self.assertEqual(self.ends(store)[3], ("p:A", "p:B"))
+        for row in (4, 5, 6):  # B's own log names the target, nobody names the Nighthawk
+            self.assertEqual(self.ends(store)[row], ("s:2:hostile_act:Nighthawk", "p:B"))
+        self.assertEqual(groups, 3)
+
+    def ends(self, store):
+        return [
+            (store.actors[src]["key"], store.actors[tgt]["key"])
+            for src, tgt in zip(store.column("src"), store.column("tgt"))
+        ]
+
+    def tackle(self, *rows, hulls=(), overrides=None):
+        """rows: (t, src key, tgt key, log id). Returns the store and each row's dup group."""
+        names = {1: "p:A", 2: "p:B", 3: "p:C"}
+        kinds = {"s": "ship_only", "st": "structure", "p": "pilot"}
+        actors = []
+        for key in {key for row in rows for key in row[1:3]}:
+            prefix, *_, label = key.split(":")
+            ship = label if prefix == "s" else None
+            actors.append({"key": key, "kind": kinds[prefix], "ship": ship, "raw": label})
+        store = fight_store(
+            [
+                (t, Kind.SCRAM, src, tgt, None, 0, 0 if names[log_id] in (src, tgt) else Flag.OBSERVED, log_id)
+                for t, src, tgt, log_id in rows
+            ],
+            actors,
+        )
+        timeline = HullTimeline()
+        for key, ship in hulls:
+            timeline.add(key, ship, 0, 1000, "peer_log")
+        assign_dup_groups(store, names, timeline, 2, overrides)
+        return store, list(store.column("dup_group"))
+
+    def test_lines_of_one_log_are_never_one_event(self):
+        muninn, sleipnir = "s:1:observed:Muninn", "s:1:observed:Sleipnir"
+        store, dup = self.tackle(
+            (100, muninn, sleipnir, 1),
+            (100, muninn, sleipnir, 1),
+            (101, "s:2:observed:Muninn", "s:2:observed:Sleipnir", 2),
+            (101, "s:3:observed:Loki", "s:3:observed:Sleipnir", 3),  # another ship
+            (103, "s:3:observed:Muninn", "s:3:observed:Sleipnir", 3),  # too late for either
+        )
+        self.assertEqual(dup, [0, -1, 0, -1, -1])
+        # The copies share one label, so that the event has one name whichever log is active.
+        self.assertEqual(self.ends(store)[0], self.ends(store)[2])
+
+    def test_a_ship_label_fits_only_a_pilot_in_that_hull(self):
+        onlooker = (100, "s:3:observed:Muninn", "s:3:observed:Sleipnir", 3)
+        for hulls, fits in (
+            ([("p:F", "Muninn"), ("p:B", "Sleipnir")], True),
+            ([("p:F", "Muninn")], True),  # nobody knows what B flew
+            ([("p:F", "Loki")], False),
+            ([("p:B", "Loki")], False),
+        ):
+            store, dup = self.tackle((100, "p:F", "p:B", 2), onlooker, hulls=hulls)
+            self.assertEqual(dup, [0, 0] if fits else [-1, -1], hulls)
+            self.assertEqual(self.ends(store)[1], ("p:F", "p:B") if fits else onlooker[1:3], hulls)
+        self.assertEqual(self.tackle((100, "st:Fort", "p:B", 2), onlooker)[1], [-1, -1])
+
+    def test_somebody_who_watched_is_neither_end(self):
+        # A's own log would say "you": the Muninn he saw is another one.
+        seen_by_a = (100, "s:1:observed:Muninn", "s:1:observed:Sleipnir", 1)
+        hulls = [("p:A", "Muninn"), ("p:B", "Sleipnir")]
+        self.assertEqual(self.tackle((100, "p:A", "p:B", 2), seen_by_a, hulls=hulls)[1], [-1, -1])
+        self.assertEqual(self.tackle((100, "p:F", "p:B", 2), seen_by_a, hulls=hulls)[1], [0, 0])
+
+    def test_two_friends_do_not_scram_each_other(self):
+        """A scrams a Muninn and a Muninn scrams B. Their own logs don't tell what A and B flew."""
+        rows = (100, "p:A", "s:1:hostile_act:Muninn", 1), (100, "s:2:hostile_act:Muninn", "p:B", 2)
+        self.assertEqual(self.tackle(*rows)[1], [-1, -1])
+        self.assertEqual(self.tackle(*rows, hulls=[("p:A", "Loki"), ("p:B", "Loki")])[1], [-1, -1])
+        # A and B shot nobody in common, so with fitting hulls they may well be the two ends.
+        self.assertEqual(self.tackle(*rows, hulls=[("p:A", "Muninn"), ("p:B", "Muninn")])[1], [0, 0])
+
+    def test_two_friends_do_not_neut_each_other(self):
+        """The same with neuts of one size. Reps between A and B need no known hull: friends rep each other."""
+        self.actors.append({"key": "s:1:hostile_act:Nighthawk", "kind": "ship_only", "ship": "Nighthawk"})
+        for kind, hulls, matched in (
+            (Kind.NEUT, {}, False),
+            (Kind.NEUT, {"p:A": "Nighthawk"}, True),
+            (Kind.NEUT, {"p:B": "Nighthawk"}, True),
+            (Kind.NEUT, {"p:A": "Nighthawk", "p:B": "Loki"}, False),
+            (Kind.REP_SHIELD, {}, True),
+        ):
+            rows = [
+                (100, kind, "p:A", "s:1:hostile_act:Nighthawk", "Module", 600, 0, 1),
+                (100, kind, "s:2:hostile_act:Nighthawk", "p:B", "Module", 600, 0, 2),
+            ]
+            store, timeline = fight_store(rows, self.actors), HullTimeline()
+            for key, ship in hulls.items():
+                timeline.add(key, ship, 0, 500, "peer_log")
+            assign_dup_groups(store, {1: "p:A", 2: "p:B"}, timeline, 2)
+            self.assertEqual(list(store.column("dup_group")), [0, 0] if matched else [-1, -1], (kind, hulls))
+
+    def test_one_log_with_two_kinds_of_labels(self):
+        """C switched overview profiles: one line names an end, the other shows only ships. Still two scrams."""
+        rows = (100, "p:F", "s:3:observed:Sleipnir", 3), (100, "s:3:observed:Muninn", "s:3:observed:Sleipnir", 3)
+        self.assertEqual(self.tackle(*rows, hulls=[("p:F", "Muninn")])[1], [-1, -1])
+
+    def test_the_nearer_scram_is_the_partner(self):
+        labels = "s:3:observed:Muninn", "s:3:observed:Sleipnir"
+        hulls = [("p:F", "Muninn"), ("p:B", "Sleipnir")]
+        rows = [(100, "p:F", "p:B", 2), (102, "p:F", "p:B", 2), (102, *labels, 3)]
+        self.assertEqual(self.tackle(*rows, hulls=hulls)[1], [-1, 0, 0])
+
+    def test_a_curators_choice_names_every_copy_that_no_log_names(self):
+        chosen = {"key": "p:X", "kind": "pilot", "name": "X"}
+        store, dup = self.tackle(
+            (100, "p:F", "p:B", 2),
+            (100, "s:3:observed:Muninn", "s:3:observed:Sleipnir", 3),
+            (200, "s:2:hostile_act:Muninn", "p:B", 2),
+            (200, "s:3:observed:Muninn", "s:3:observed:Sleipnir", 3),
+            (300, "s:3:observed:Muninn", "s:3:observed:Sleipnir", 3),
+            overrides={"s:3:observed:Muninn": chosen},
+            hulls=[("p:F", "Muninn")],
+        )
+        self.assertEqual(dup, [0, 0, 1, 1, -1])
+        self.assertEqual(self.ends(store)[:2], [("p:F", "p:B")] * 2)
+        self.assertEqual(self.ends(store)[2:4], [("p:X", "p:B")] * 2)
+        self.assertEqual(self.ends(store)[4][0], "s:3:observed:Muninn")  # left to attribution
+
+    def test_a_row_left_over_makes_the_others_move_up(self):
+        self.assertEqual(_pair_up([]), [])
+        self.assertEqual(_pair_up([[], [(1, 7)]]), [None, 7])
+        self.assertEqual(_pair_up([[(0, 1), (1, 0)], [(0, 1)]]), [0, 1])
+        # Each row is closest to the event of the next one; the last row has only a taken one.
+        self.assertEqual(_pair_up([[(0, 1), (1, 0)], [(0, 2), (1, 1)], [(1, 2)]]), [0, 1, 2])
+        self.assertEqual(_pair_up([[(0, 0)], [(0, 0)], [(0, 0)]]), [0, None, None])
+        # A run too long to move gives up one row, not the time.
+        run = [[(0, i + 1), (1, i)] for i in range(3 * MAX_SWAPS)] + [[(1, 3 * MAX_SWAPS)]]
+        self.assertEqual(_pair_up(run), [*range(1, 3 * MAX_SWAPS + 1), None])
 
 
 class HullsTest(TestCase):
@@ -209,6 +350,11 @@ class HullsTest(TestCase):
         self.assertEqual([o.ship for o in hulls.intervals("p:A")], ["Porpoise", "Sleipnir"])
         self.assertEqual(hulls.intervals("p:A")[1].last, 4500)
         self.assertIn("p:A", hulls.keys())
+        # One log saw him in a Loki before and after another saw his pod.
+        pod = HullTimeline()
+        pod.add("p:C", "Loki", 0, 600, "peer_log")
+        pod.add("p:C", "Capsule", 126, 130, "peer_log")
+        self.assertEqual([pod.at("p:C", t) for t in (125, 128, 131, 600, 900)], ["Loki", "Capsule"] + 3 * ["Loki"])
         single = HullTimeline()
         single.add("p:B", "Loki", 100, 100, "killmail")
         self.assertEqual(single.at("p:B", 99999), "Loki")
@@ -296,7 +442,7 @@ class SidesTest(TestCase):
 
 
 class AttributionTest(TestCase):
-    def test_peer_match_elimination_override(self):
+    def test_elimination_and_override(self):
         hulls = HullTimeline()
         hulls.add("p:logged", "Loki", 0, 1000, "peer_log")
         hulls.add("p:other", "Loki", 0, 1000, "killmail")
@@ -304,14 +450,12 @@ class AttributionTest(TestCase):
         side_of = {"p:me": 0, "p:logged": 0, "p:other": 0, "p:enemy": 1}
         actors = [
             ShipOnlyActor("s:1:friendly_act:Loki", 1, FRIENDLY_ACT, "Loki", [100, 200], "p:me"),
-            ShipOnlyActor("s:1:friendly_act:Matched", 1, FRIENDLY_ACT, "Loki", [100], "p:me"),
             ShipOnlyActor("s:1:hostile_act:Loki", 1, HOSTILE_ACT, "Loki", [100], "p:me"),
             ShipOnlyActor("s:1:observed:Loki", 1, "observed", "Loki", [100], "p:me"),
             ShipOnlyActor("s:1:friendly_act:Pinned", 1, FRIENDLY_ACT, "Loki", [100], "p:me"),
         ]
         result = attribute(
             actors,
-            {"s:1:friendly_act:Matched": Counter({"p:logged": 3})},
             side_of,
             {"p:me", "p:logged", "p:other", "p:enemy"},
             hulls,
@@ -319,7 +463,6 @@ class AttributionTest(TestCase):
             {"s:1:friendly_act:Pinned": "p:me"},
         )
         self.assertEqual(result["s:1:friendly_act:Loki"], ("p:other", "elimination"))
-        self.assertEqual(result["s:1:friendly_act:Matched"], ("p:logged", "peer_log"))
         self.assertEqual(result["s:1:hostile_act:Loki"], ("p:enemy", "elimination"))
         self.assertNotIn("s:1:observed:Loki", result)
         self.assertEqual(result["s:1:friendly_act:Pinned"], ("p:me", "manual"))

@@ -8,7 +8,7 @@ from fightlog.catalog import Catalog, load_catalog
 from .classify import BareNameClassifier
 from .context import match_context
 from .events import Actor, ActorKind, Event, Flag, Kind, ParsedLog
-from .labels import LabelTemplate, parse_damage_label, parse_overview_label, tokenize_overview
+from .labels import UNREADABLE_LABELS, LabelTemplate, parse_damage_label, parse_overview_label, tokenize_overview
 from .markup import clean, leading_color
 from .patterns import DAMAGE_STYLE, DRONE_STYLE, OVERVIEW_STYLE, YOU, RawEvent, match_combat, skeleton
 
@@ -97,7 +97,7 @@ def parse_log(data: bytes, catalog: Catalog | None = None) -> ParsedLog:
                     known_pilots[actor.name] = actor
     known_corps = {name: actor.corp for name, actor in known_pilots.items()}
 
-    # Pass 3: learn the overview label layout from pilots we already know.
+    # Pass 3: learn the overview label layout from pilots we already know and from the labels themselves.
     template = LabelTemplate()
     token_cache = {}
     for _, _, ev in raw_events:
@@ -119,6 +119,7 @@ def parse_log(data: bytes, catalog: Catalog | None = None) -> ParsedLog:
                 classifier.note_incoming(ev.src, ev.module)
 
     overview_cache: dict[str, Actor] = {}
+    unreadable: set[str] = set()
 
     def resolve(label: str, style: str, owner: str | None) -> Actor:
         if label == YOU:
@@ -134,12 +135,17 @@ def parse_log(data: bytes, catalog: Catalog | None = None) -> ParsedLog:
             actor = classifier.demote_ship_only(actor)
             if actor.kind == ActorKind.UNKNOWN and actor.name in known_pilots:
                 actor = known_pilots[actor.name]
+            elif template.is_unreadable(token_cache[label], actor):
+                unreadable.add(label)
             overview_cache[label] = actor
         return actor
 
     for t, line_no, ev in raw_events:
         src = resolve(ev.src, ev.src_style, ev.owner)
         tgt = resolve(ev.tgt, ev.tgt_style, None)
+        ends = ((ev.src, ev.src_style), (ev.tgt, ev.tgt_style))
+        if unreadable and any(label in unreadable and style == OVERVIEW_STYLE for label, style in ends):
+            parsed.warnings[UNREADABLE_LABELS] += 1
         flags = Flag.NONE
         module = ev.module
         if ev.aoe_hint or (module and catalog.is_aoe(module)):

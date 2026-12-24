@@ -1,11 +1,12 @@
 """Engagement → fight assignment and automatic merging (technical plan §4.4)."""
 
-from datetime import timedelta
+from dataclasses import dataclass
+from datetime import datetime, timedelta
 
 from fightlog import app_settings
 from fightlog.models import CombatLog, Engagement, Fight
 
-from .fights import bump_versions
+from .fights import bump_versions, is_kept_when_empty
 
 
 def _fight_keys(fight: Fight) -> set[str]:
@@ -15,8 +16,8 @@ def _fight_keys(fight: Fight) -> set[str]:
     return keys
 
 
-def _overlap(fight: Fight | Engagement, engagement) -> float:
-    """Seconds a fight (or another engagement) and an engagement share (negative when they don't touch)."""
+def _overlap(fight: Fight, engagement) -> float:
+    """Seconds a fight and an engagement share (negative when they don't touch)."""
     lo = max(fight.start_at, engagement.start_at)
     hi = min(fight.end_at, engagement.end_at)
     return (hi - lo).total_seconds()
@@ -33,10 +34,16 @@ def _sharing(fights: list[Fight], keys: set[str], listener_key: str) -> list[tup
     return qualifying
 
 
-def _qualifying(nearby: list[Fight], engagement, listener_key: str) -> list[tuple[int, Fight]]:
-    """The fights an engagement belongs to: any number of visible ones, or a single deleted one."""
+def _qualifying(nearby: list[Fight], engagement, listener_key: str, before=()) -> list[tuple[int, Fight]]:
+    """The fights an engagement belongs to: any number of visible ones, or a single deleted one.
+
+    ``before``: the visible fights it was in until its log was parsed again. They always qualify:
+    without this log, a fight may have no pilots left to be recognised by.
+    """
     keys = set(engagement.actor_keys or [])
     qualifying = _sharing([f for f in nearby if not f.is_deleted], keys, listener_key)
+    found = {f.pk for _, f in qualifying}
+    qualifying += [(0, f) for f in before if f.pk not in found]
     if qualifying:
         return qualifying
     # A late log of a deleted fight joins it: it stays hidden and shares its fate.
@@ -51,39 +58,74 @@ def _qualifying(nearby: list[Fight], engagement, listener_key: str) -> list[tupl
     return []
 
 
-def _deleted_home(engagement, previous: list[Engagement]) -> Fight | None:
-    """The deleted fight this part of a log was in before it was parsed again, if it was in one.
+@dataclass
+class Home:
+    """Where a stretch of a log was before the log was parsed again."""
 
-    Without its engagements a fight has no pilots left to be recognised by, so a deleted fight with
-    a single log would otherwise come back as a new, visible fight.
+    start_at: datetime
+    fight_ids: list[int]
+    stays: bool  # it goes back whatever else is nearby; otherwise its fights are candidates like any other
+
+
+def _current(fight_id: int) -> Fight | None:
+    """A fight by the ID it had a moment ago: it may have been merged into another one since."""
+    fight = Fight.objects.filter(pk=fight_id).first()
+    return fight or Fight.objects.filter(redirects__old_id=fight_id).first()
+
+
+def homes_before(start_at: datetime, end_at: datetime, previous: list[Engagement], names=()) -> list[Home]:
+    """The homes of a freshly parsed stretch of a log, in order of time. Each lasts until the next one starts.
+
+    ``previous``: the engagements the log had until now, in order of time.
+    ``names``: the pilot keys read in the stretch.
+
+    A stretch over parts of different fights has one home per part when any of these fights was
+    edited, posted or deleted, so that a split, a move or a deleted half survives. Fights nobody
+    touched make up one home: the stretch shows that they belong together.
     """
-    before = [e for e in previous if _overlap(e, engagement) >= 0]
-    if not before or any(not e.fight.is_deleted for e in before):
-        return None
-    home = max(before, key=lambda e: _overlap(e, engagement)).fight
-    return Fight.objects.get(pk=home.pk)  # its window may have grown with the engagement before this one
+    parts: list[tuple[datetime, Fight]] = []
+    for engagement in previous:
+        if engagement.start_at <= end_at and engagement.end_at >= start_at:
+            fight = _current(engagement.fight_id)
+            if fight and not (parts and parts[-1][1] == fight):
+                parts.append((engagement.start_at, fight))
+    fights = {fight.pk: fight for _, fight in parts}
+    if any(fight.is_deleted or is_kept_when_empty(fight) for fight in fights.values()):
+        return [Home(at, [fight.pk], stays=True) for at, fight in parts]
+    # A stretch that got no longer connects its fight to nothing new. A longer copy only adds to the end.
+    longer = all(engagement.end_at < end_at for engagement in previous if engagement.start_at <= end_at)
+    # Unless a newer parser reads pilots in it that the older one missed, and no other log is in its fight.
+    known = {key for engagement in previous for key in engagement.actor_keys or ()}
+    renamed = not known.issuperset(names) and not any(fight.engagements.exists() for fight in fights.values())
+    return [Home(start_at, list(fights), stays=len(fights) == 1 and not longer and not renamed)]
 
 
-def assign_log_engagements(log: CombatLog, previous: list[Engagement] = ()) -> set[int]:
+def assign_log_engagements(log: CombatLog, homes: dict[int, Home] | None = None) -> set[int]:
     """Put each unassigned engagement of a log into a fight. Returns affected fight IDs.
 
-    ``previous``: the engagements the log had, with their fights, before it was parsed again.
+    ``homes``: by engagement ID, where it was before the log was parsed again.
     The caller holds the clustering lock and has opened a transaction.
     """
+    from .curation import merge_fights
+
     tolerance = timedelta(seconds=app_settings.FIGHTLOG_MERGE_TOLERANCE_SECONDS)
     affected: set[int] = set()
+    left: dict[int, int] = {}  # a fight that lost an engagement → the fight that got it
     listener_key = f"p:{log.listener_name}"
-    for engagement in log.engagements.filter(fight__isnull=True):
-        home = _deleted_home(engagement, previous)
-        if home:
-            qualifying = [(0, home)]
+    homes = {pk: home for pk, home in (homes or {}).items() if home.fight_ids}
+    # Those with a home first: until they are back, their fights can't be recognised by the others.
+    for engagement in sorted(log.engagements.filter(fight__isnull=True), key=lambda e: e.pk not in homes):
+        home = homes.get(engagement.pk)
+        before = [fight for fight in map(_current, home.fight_ids) if fight] if home else []
+        if before and home.stays:
+            qualifying = [(0, before[0])]
         else:
             nearby = list(  # already within the merge tolerance
                 Fight.objects.filter(
                     start_at__lte=engagement.end_at + tolerance, end_at__gte=engagement.start_at - tolerance
                 )
             )
-            qualifying = _qualifying(nearby, engagement, listener_key)
+            qualifying = _qualifying(nearby, engagement, listener_key, before)
         if not qualifying:
             fight = Fight.objects.create(
                 title=f"Fight {engagement.start_at:%Y-%m-%d %H:%M}",
@@ -97,12 +139,10 @@ def assign_log_engagements(log: CombatLog, previous: list[Engagement] = ()) -> s
             if curated:
                 fight = max(curated, key=lambda sf: (sf[0], -sf[1].pk))[1]
             else:
-                from .curation import merge_fights
-
-                fights = [f for _, f in qualifying]
-                fight = merge_fights(fights, user=None)
+                fight = merge_fights([f for _, f in qualifying], user=None)
         engagement.fight = fight
         engagement.save(update_fields=["fight"])
+        left.update({f.pk: fight.pk for f in before if f != fight})
         changed = False
         if engagement.start_at < fight.start_at:
             fight.start_at = engagement.start_at
@@ -113,6 +153,11 @@ def assign_log_engagements(log: CombatLog, previous: list[Engagement] = ()) -> s
         if changed:
             fight.save(update_fields=["start_at", "end_at"])
         affected.add(fight.pk)
+    for old_id, fight_id in left.items():
+        # A curated fight took the last part of an unedited one, whose link has to lead there now.
+        empty = Fight.objects.filter(pk=old_id, engagements__isnull=True).first()
+        if empty:
+            merge_fights([_current(fight_id), empty], user=None)
     bump_versions(affected)
     return affected
 
@@ -126,4 +171,4 @@ def refresh_window(fight: Fight) -> None:
         fight.save(update_fields=["start_at", "end_at"])
 
 
-__all__ = ["Engagement", "assign_log_engagements", "refresh_window"]
+__all__ = ["Engagement", "Home", "assign_log_engagements", "homes_before", "refresh_window"]

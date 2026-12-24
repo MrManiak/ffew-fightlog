@@ -19,6 +19,7 @@ from fightlog.parser import PARSER_VERSION
 logger = get_extension_logger(__name__)
 
 RECHECKS = (timedelta(hours=1), timedelta(hours=6), timedelta(hours=24))
+JUST_CHECKED = timedelta(minutes=10)  # a recheck this soon after a check has nothing new to find
 
 
 def _notify_uploaders(log: CombatLog, title: str, message: str, level: str = "danger") -> None:
@@ -54,6 +55,8 @@ def process_log(log_id: int) -> None:
 )
 def rebuild_fight(self, fight_id: int) -> None:
     """Rebuild one fight. Uploads that land during a run queue exactly one follow-up."""
+    from fightlog.services import zkb
+    from fightlog.services.fights import bump_versions, queue_rebuilds
     from fightlog.services.rebuild import rebuild_fight as do_rebuild
 
     try:
@@ -61,8 +64,23 @@ def rebuild_fight(self, fight_id: int) -> None:
             fight = do_rebuild(fight_id)
     except LockBusy as ex:
         raise self.retry(countdown=10) from ex
-    if fight is not None and app_settings.FIGHTLOG_ZKB_ENABLED and fight.zkb_checked_at is None:
-        link_zkill.apply_async(args=[fight_id, 0], countdown=5, priority=6)
+    if fight is None:
+        return
+    # This fight's new kills or new window can make a kill its own that another fight has had so far.
+    outdated = zkb.fights_with_kills_of(fight)
+    bump_versions(outdated)
+    queue_rebuilds(outdated, countdown=2)
+    if app_settings.FIGHTLOG_ZKB_ENABLED and not zkb.is_covered(fight):
+        now = timezone.now()
+        if fight.zkb_checked_at and now - fight.zkb_checked_at < JUST_CHECKED:
+            # Uploads after a fight come one by one: wait a while, so that one check covers several.
+            link_zkill.apply_async(args=[fight_id, 0], countdown=300, priority=6)
+        elif fight.zkb_checked_at and fight.end_at + RECHECKS[-1] < now:
+            # An upgrade rebuilds all old fights. Without a countdown their checks wait in the queue behind any other
+            # task. With one the worker would hold them all, and get to nothing else until they are done.
+            link_zkill.apply_async(args=[fight_id, 0], priority=8)
+        else:
+            link_zkill.apply_async(args=[fight_id, 0], countdown=5, priority=6)
 
 
 @shared_task(bind=True, base=QueueOnce, once={"keys": ["fight_id", "recheck"], "graceful": True}, max_retries=5)
@@ -77,20 +95,29 @@ def link_zkill(self, fight_id: int, recheck: int = 0) -> None:
         return  # restoring a deleted fight queues this check again
     system_before = (fight.system_id, fight.system_source)
     try:
-        new_links = zkb.link_fight(fight)
+        with cache_lock(f"zkb-{fight_id}", timeout=900, blocking=False):
+            # Every check queues the next recheck, so several can be due at the same time. One is enough.
+            is_repeat = recheck > 0 and zkb.is_covered(fight, since=timezone.now() - JUST_CHECKED)
+            changed = 0 if is_repeat else zkb.link_fight(fight)
+    except LockBusy as ex:  # this fight is being checked, or too many others wait for zKillboard
+        raise self.retry(countdown=60, exc=ex)
     except zkb.ZkbRateLimited as ex:
         raise self.retry(countdown=max(1, int(ex.retry_at - timezone.now().timestamp()) + 1))
     except requests.RequestException as ex:
         raise self.retry(countdown=300, exc=ex)
     fight.refresh_from_db()
-    if new_links or (fight.system_id, fight.system_source) != system_before:
+    if changed or (fight.system_id, fight.system_source) != system_before:
         bump_versions([fight_id])
         queue_rebuilds([fight_id], countdown=2)
+    elif not zkb.is_covered(fight):
+        # The logs changed during the check. A rebuild that ended meanwhile couldn't queue the next
+        # check, because this one still held its place in the queue: have another rebuild do it.
+        queue_rebuilds([fight_id], countdown=2)
     now = timezone.now()
-    if recheck < len(RECHECKS) and now - fight.end_at < timedelta(hours=24):
-        eta = fight.end_at + RECHECKS[recheck]
-        if eta > now:
-            link_zkill.apply_async(args=[fight_id, recheck + 1], eta=eta, priority=6)
+    for step, delay in enumerate(RECHECKS[recheck:], start=recheck + 1):
+        if fight.end_at + delay > now:
+            link_zkill.apply_async(args=[fight_id, step], eta=fight.end_at + delay, priority=6)
+            break
 
 
 @shared_task(bind=True, base=QueueOnce, once={"keys": ["post_id"], "graceful": True}, max_retries=5)

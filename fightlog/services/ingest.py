@@ -2,9 +2,11 @@
 
 import gzip
 import hashlib
+from bisect import bisect_left
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from datetime import timezone as dt_timezone
+from itertools import pairwise
 
 from django.db import transaction
 from django.utils import timezone
@@ -12,12 +14,12 @@ from django.utils import timezone
 from allianceauth.services.hooks import get_extension_logger
 
 from fightlog import app_settings
-from fightlog.analysis.engagements import engagements_for_log, pilot_keys
-from fightlog.analysis.store import BlobTooLarge
+from fightlog.analysis.engagements import build_store, engagements_for_log, pilot_keys
+from fightlog.analysis.store import BlobTooLarge, EventStore
 from fightlog.catalog import load_catalog
 from fightlog.locks import cache_lock
 from fightlog.models import CombatLog, CombatLogUpload, Engagement, Fight
-from fightlog.parser import PARSER_VERSION, ParsedLog, parse_filename, parse_log, read_header
+from fightlog.parser import PARSER_VERSION, UNREADABLE_LABELS, ParsedLog, parse_filename, parse_log, read_header
 from fightlog.parser.reader import decode
 
 logger = get_extension_logger(__name__)
@@ -156,6 +158,8 @@ def process_log(log: CombatLog) -> set[int]:
     log.combat_lines = parsed.combat_lines
     log.matched_lines = parsed.matched_lines
     log.warnings = dict(parsed.warnings.most_common(50))
+    if UNREADABLE_LABELS in parsed.warnings:  # the uploader can do something about this one
+        log.warnings[UNREADABLE_LABELS] = parsed.warnings[UNREADABLE_LABELS]
     log.context = [c.to_dict() for c in parsed.context]
     log.label_template = parsed.label_template
     log.first_event_at = _dt(parsed.first_event_t)
@@ -170,17 +174,34 @@ def process_log(log: CombatLog) -> set[int]:
             return set()  # deleted or purged while it was parsed
         if current.sha256 == log.sha256:
             log.purged_ranges = current.purged_ranges
-            return _store_parsed(log, parsed)
+            return _store_parsed(log, parsed, current.last_event_at)
         log.refresh_from_db()
     # A longer copy came in while the shorter one was parsed, and its own task may have been dropped.
     return process_log(log)
 
 
-def _store_parsed(log: CombatLog, parsed: ParsedLog) -> set[int]:
-    """Replace a log's engagements with freshly parsed ones. The caller holds the clustering lock."""
-    from fightlog.services.clustering import assign_log_engagements
+def _cut(store: EventStore, starts: list[datetime], log: CombatLog, parsed: ParsedLog) -> list[EventStore]:
+    """A store in one piece per start, up to the next one. A piece only knows its own pilots and hulls.
 
-    previous = list(log.engagements.exclude(fight__isnull=True).select_related("fight").defer("store"))
+    What comes before the first start belongs to the first piece.
+    """
+    if len(starts) == 1:
+        return [store]
+    events = {event.line_no: event for event in parsed.events}
+    times, lines = store.column("t"), store.column("line_no")
+    edges = [0, *(bisect_left(times, int(start.timestamp())) for start in starts[1:]), len(times)]
+    return [build_store([events[n] for n in lines[lo:hi]], log.pk, parsed.listener) for lo, hi in pairwise(edges)]
+
+
+def _store_parsed(log: CombatLog, parsed: ParsedLog, seen_until: datetime | None = None) -> set[int]:
+    """Replace a log's engagements with freshly parsed ones. The caller holds the clustering lock.
+
+    ``seen_until``: the last event the log had until now. What comes later is from a longer copy.
+    """
+    from fightlog.services.clustering import assign_log_engagements, homes_before
+
+    # A split, move or merge by hand doesn't hold the clustering lock: wait for one that is being saved.
+    previous = list(log.engagements.select_for_update().exclude(fight__isnull=True).defer("store"))
     affected = detach_log(log)
     if not parsed.is_english:
         log.status = CombatLog.Status.REJECTED
@@ -193,6 +214,8 @@ def _store_parsed(log: CombatLog, parsed: ParsedLog) -> set[int]:
         app_settings.FIGHTLOG_ENGAGEMENT_GAP_SECONDS,
         app_settings.FIGHTLOG_MIN_PVP_EVENTS,
         skip_ranges=log.purged_ranges or (),  # fights deleted for good don't come back
+        known=[(int(e.start_at.timestamp()), int(e.end_at.timestamp())) for e in previous],
+        seen_until=int(seen_until.timestamp()) if seen_until else None,
     )
     if not stores:
         log.status = CombatLog.Status.NO_PVP
@@ -200,16 +223,22 @@ def _store_parsed(log: CombatLog, parsed: ParsedLog) -> set[int]:
         log.purge_after = timezone.now() + timedelta(days=app_settings.FIGHTLOG_NO_PVP_RETENTION_DAYS)
         log.save(update_fields=PROCESSED_FIELDS)
         return affected
+    homes = {}
     try:
-        for store in stores:
-            Engagement.objects.create(
-                log=log,
-                start_at=_dt(store.column("t")[0]),
-                end_at=_dt(store.column("t")[-1]),
-                event_count=len(store),
-                actor_keys=pilot_keys(store),
-                store=store.encode(app_settings.FIGHTLOG_MAX_BLOB_BYTES),
-            )
+        for whole in stores:
+            before = homes_before(_dt(whole.column("t")[0]), _dt(whole.column("t")[-1]), previous, pilot_keys(whole))
+            for home, store in zip(before, _cut(whole, [home.start_at for home in before], log, parsed)):
+                if not store:
+                    continue  # nothing is left of this part
+                engagement = Engagement.objects.create(
+                    log=log,
+                    start_at=_dt(store.column("t")[0]),
+                    end_at=_dt(store.column("t")[-1]),
+                    event_count=len(store),
+                    actor_keys=pilot_keys(store),
+                    store=store.encode(app_settings.FIGHTLOG_MAX_BLOB_BYTES),
+                )
+                homes[engagement.pk] = home
     except BlobTooLarge as ex:
         log.engagements.all().delete()
         log.status = CombatLog.Status.FAILED
@@ -220,7 +249,7 @@ def _store_parsed(log: CombatLog, parsed: ParsedLog) -> set[int]:
     log.status_message = ""
     log.purge_after = None
     log.save(update_fields=PROCESSED_FIELDS)
-    affected |= assign_log_engagements(log, previous)
+    affected |= assign_log_engagements(log, homes)
     return affected
 
 

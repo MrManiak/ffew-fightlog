@@ -20,7 +20,7 @@ class FightAdmin(admin.ModelAdmin):
     list_display = ("title", "start_at", "system", "is_curated", "data_version", "built_version", "deleted_at")
     list_filter = (("deleted_at", admin.EmptyFieldListFilter),)
     search_fields = ("title",)
-    readonly_fields = ("summary", "data_version", "built_version", "created_at", "updated_at")
+    readonly_fields = ("summary", "data_version", "built_version", "zkb_coverage", "created_at", "updated_at")
     exclude = ("tags",)
     actions = ["rebuild"]
 

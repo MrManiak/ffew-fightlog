@@ -6,7 +6,13 @@ Entries say when the **parser** changed. After upgrading to such a version, run 
 
 ## [Unreleased]
 
-The parser is unchanged (version 1), so no re-parse is needed. This version has a database migration.
+The parser changed (version 2). After upgrading, run `python manage.py migrate` and then `python manage.py fightlog_reparse`, which also rebuilds the fights. This version has three database migrations.
+
+What to expect after the re-parse:
+
+- Numbers of existing fights can change, because most of the fixes below take effect when a fight is rebuilt.
+- Each fight is checked on zKillboard once more, after all other background tasks. The requests are spaced by `FIGHTLOG_ZKB_REQUEST_DELAY_MS`, so allow about 15 seconds per fight, or more than an hour for 300 fights.
+- Moving one pilot to another side used to move their whole alliance or corporation. Where it did, the group stays on that side and is now shown as moved. A curator can undo that for the whole group.
 
 ### Added
 
@@ -23,14 +29,35 @@ The parser is unchanged (version 1), so no re-parse is needed. This version has 
   - a *Missiles* column in the pilot drill-down's weapons table
 
   They appear only when the fight has any. Bombs and probes in flight count as missiles. Missiles fired by NPCs are not counted, like every other NPC event. Existing fights show the figure without a rebuild.
+- **Moving a whole alliance or corporation to a side.** The list on the fight page now has both whole groups and single pilots. A moved group includes its pilots from later uploads, and moves can be undone.
+- A log whose overview ship label can't be read says so in *My logs* and on the fight page.
 
 ### Changed
 
+- Links to a fight carry only the logs that were switched on or off, so a shared link also shows logs uploaded after it was sent. Older links with a full list of logs still work.
 - Damage to missiles never counts as *Dmg out* any more. The tick box that used to add it is now *Count damage to drones and structures* and adds only those. Links shared with the box ticked show a lower *Dmg out* than before in fights with smartbombed missiles.
 - The daily `purge_expired_logs` task now also purges deleted fights. The beat entry from [install.md](docs/install.md) stays as it is.
 
 ### Fixed
 
+- **Fight page**
+  - Anyone who had opened a fight before kept seeing the logs of that first visit. Logs uploaded later and *Exclude for everyone* did not reach them, not even the curator who had excluded the log. The page now remembers only the logs you switched yourself. Choices saved by earlier versions are forgotten once.
+  - Choosing a pilot, log or time window with deaths but nothing else to draw broke the page until it was reloaded.
+  - With every log switched off, the page showed the numbers of all of them.
+- **Sides**
+  - Listing a corporation on the *Allies* page did nothing when the corporation is in an alliance.
+  - Moving one pilot to another side moved their whole alliance or corporation.
+  - A pilot who had changed corporation could give everyone with the new ticker the old corporation and alliance, and put enemies on our side.
+- **Who did what**
+  - With an overview label that shows only the ship type, one pilot could get the reps, cap, neuts, jams and tackle of everybody in the same hull. Each action now goes to the pilot whom another log names, and only the rest stays unknown.
+  - Scrams and disrupts on or by an uploader were counted again when another uploader saw them.
+  - Reps to a pilot, and tackle on them, could count twice after they lost their pod and came back in the same hull.
+  - Overview ship labels can have their fields in any order. Labels such as `Oneiros [Pilot] [CORP]` or `[CORP] Pilot (Oneiros)` named the pilot after a ticker, or lost all reps, cap, neuts, jams and tackle.
+- **Parsing a log again**
+  - Replacing a log with a longer copy, or running `fightlog_reparse`, gave a fight with a single log a new link, and left its title, notes and other edits behind in an empty fight. It also undid splits. Fights now stay as they were.
+- **Kills**
+  - Fights uploaded more than an hour after they ended were checked on zKillboard only once, and logs added later never led to another check, so kills could be missing.
+  - After a split, the original fight kept every kill, loss and ISK of the part split off. Splits made earlier are corrected when the fight is rebuilt.
 - Every confirmation and error message was shown twice at the top of the page: once by Alliance Auth and once by the plugin.
 - On *My logs*, declining the "Delete this log for everyone?" confirmation left that log's *Delete* button dead until the page was reloaded.
 - Notes saved while a fight was being rebuilt or checked on zKillboard could be lost when that finished. Both now save only what they compute.

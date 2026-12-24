@@ -38,7 +38,10 @@ class EventStore:
         self.actors: list[dict] = list(actors or [])
         self.modules: list[str] = list(modules or [])
         self.meta: dict = dict(meta or {})
-        self._actor_index = {a["key"]: i for i, a in enumerate(self.actors)}
+        self._actor_index: dict[str, int] = {}
+        for i, actor in enumerate(self.actors):
+            self._actor_index.setdefault(actor["key"], i)  # see labelled_actor_id: a key can come back
+        self._label_index: dict[tuple[int, str], int] = {}
         self._module_index = {m: i for i, m in enumerate(self.modules)}
 
     def __len__(self) -> int:
@@ -53,6 +56,21 @@ class EventStore:
             idx = len(self.actors)
             self.actors.append(actor)
             self._actor_index[key] = idx
+        return idx
+
+    def labelled_actor_id(self, actor: dict, raw: str | None) -> int:
+        """An entry for ``actor`` that shows ``raw``, the label one log gave it.
+
+        Such entries share the actor's key, so everything counts for the same actor.
+        """
+        raw = raw or ""
+        first = self.actor_id(actor)
+        if self.actors[first].get("raw", "") == raw:
+            return first
+        idx = self._label_index.get((first, raw))
+        if idx is None:
+            idx = self._label_index[(first, raw)] = len(self.actors)
+            self.actors.append({**self.actors[first], "raw": raw})
         return idx
 
     def module_id(self, module: str | None) -> int:

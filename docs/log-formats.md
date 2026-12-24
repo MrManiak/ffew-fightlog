@@ -70,7 +70,25 @@ Special cases:
 - **NPCs** get no label: `Guristas Murderer`.
 - **Empty labels:** some rep, cap and nos lines name nobody (`repaired by - <module>`).
 
-`LabelTemplate` learns, per log, which bracket holds which field. It uses pilots whose damage lines identify them exactly. The listener's settings apply to every line of a log, so one template per log is enough.
+`LabelTemplate` learns, per log, which bracket holds which field. The listener's settings apply to every line of a log, so one template per log is enough. It works in two steps:
+
+1. **The usual layouts** are the ones in the table: the ship type first, and the pilot in the last square bracket or in bare text. Whether a single ticker is the corp's or the alliance's, and which of two comes first, is learned from pilots whose damage lines identify them exactly.
+2. **Any other order** is learned from labels that make no sense in the usual layouts, such as `Oneiros [Pilot Alfa] [SLUP]`, `[SLUP] Pilot Alfa (Oneiros)` or `Pilot Alfa [SLUP] (Oneiros)`. Every way to hand out the fields is tried on all labels of the log, and the one that removes the most contradictions is used, for the label shapes it fits in at least half of their labels.
+
+What counts as a contradiction:
+- no ship type where the layout says it is. The catalog knows every ship, drone and structure type
+- a ticker longer than 5 characters. Spaces prove nothing, because tickers may contain them
+- a pilot who is known from a damage line but sits in another field or has another corp's ticker, or a pilot name that is a known corp's ticker
+- a pilot name that could be a ticker while a longer text sits in a ticker's place
+- a pilot name with a character that no pilot name has, such as `{` or `|`. This only rules out layouts other than the usual ones. `Oneiros {SLUP} Pilot Alfa` is still read as a pilot named `{SLUP} Pilot Alfa`, but it gives a warning
+- a pilot in two corps or two alliances, or a corp in two alliances
+
+A label that doesn't fit the learned layout is read the usual way. So is the whole log when nothing contradicts the usual layouts, or when two layouts fit equally well but name different pilots.
+
+When labels still can't be read, `ParsedLog.warnings` counts their events under `UNREADABLE_LABELS`, a sentence instead of a line skeleton, and My logs and the fight page show it. These can't be read at all:
+- labels without a pilot name (`Oneiros [SLUP]`) or without a ship type (`[SLUP] Pilot Alfa`)
+- a pilot name followed by the ship type without any bracket (`Pilot Alfa Oneiros`), which looks just like the name of an NPC, such as `Guri Malakim Tornado`
+- tickers without brackets next to a name (`SLUP Pilot Alfa (Oneiros)`), which become a part of the name. This one gives no warning
 
 ## Combat lines
 

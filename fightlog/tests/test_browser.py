@@ -13,18 +13,32 @@ The pages load Bootstrap, Chart.js and DataTables from their CDNs, as Alliance A
 import os
 import threading
 from unittest import mock, skipUnless
+from urllib.parse import parse_qs, urlsplit
+from uuid import uuid4
 
 from django.conf import settings
 from django.contrib.staticfiles.testing import StaticLiveServerTestCase
-from django.test import TestCase
+from django.core.files.uploadedfile import SimpleUploadedFile
+from django.test import Client, TestCase
 from django.urls import reverse
 
-from fightlog.models import Fight
+from fightlog.models import CombatLog, Fight
 from fightlog.services import zkb
+from fightlog.services.analysis import clear_lru
 from fightlog.services.rebuild import rebuild_fight
 
 from .test_reference_fight import main_fight
-from .utils import ALL_PERMS, FIGHT_DAY_AFTER, FIVE_LOGS, fleet_owner, ingest_fixture, offline
+from .utils import (
+    ALL_PERMS,
+    FIGHT_DAY_AFTER,
+    FIVE_LOGS,
+    fixture_bytes,
+    fixture_filename,
+    fleet_owner,
+    ingest_fixture,
+    make_user,
+    offline,
+)
 
 try:
     from playwright.sync_api import sync_playwright
@@ -32,6 +46,7 @@ except ImportError:  # pragma: no cover
     sync_playwright = None
 
 READY_JS = "document.getElementById('analysis-status').textContent.includes('pilots')"
+SETTLED_JS = "!document.getElementById('analysis-status').textContent.startsWith('Loading')"
 
 TOTALS_JS = """() => {
     const r = window.fightlog.lastResult();
@@ -88,10 +103,58 @@ MISSILES_JS = """() => {
     };
 }"""
 
+# What the page shows and keeps about the logs: the ticked boxes, the analysis, the address and the browser's storage.
+LOGS_JS = """() => {
+    const saved = JSON.parse(localStorage.getItem(`fightlog-fight-${document.getElementById('fight-root').dataset.fightId}`));
+    const params = new URLSearchParams(location.search);
+    return {
+        ticked: Array.from(document.querySelectorAll('.log-toggle:checked')).map((b) => Number(b.value)).sort((a, b) => a - b),
+        active: window.fightlog.lastResult().active_logs,
+        address: Object.fromEntries(['logs', 'logs_off', 'logs_on'].filter((n) => params.has(n)).map((n) => [n, params.get(n)])),
+        saved: {list: saved.logs || null, off: saved.logsOff, on: saved.logsOn},
+        damage: window.fightlog.lastResult().pilots.reduce((sum, p) => sum + p.damage_out, 0),
+    };
+}"""
+
+NOTHING_SAVED = {"list": None, "off": [], "on": []}
+
+# The chart and everything beside it that has to follow the same choice.
+CHART_JS = """() => {
+    const r = window.fightlog.lastResult();
+    const shown = (selector) => document.querySelectorAll(selector).length;
+    return {
+        lines: window.fightlog.chart() ? window.fightlog.chart().data.datasets.length : null,
+        labels: r.labels.length,
+        window: r.window,
+        rows: shown('table.fl-pilots tbody tr'),
+        pilots: r.pilots.length,
+        targets: shown('#targets-table tbody tr'),
+        expectedTargets: Math.min(r.targets.length, 50),
+        caption: document.querySelector('#totals .w-100').textContent,
+    };
+}"""
+
 # Chart.js draws nothing when the tooltip has no title or body left after filtering.
 TOOLTIP_QUIET_JS = """() => {
     const t = window.fightlog.chart().tooltip;
     return t.opacity === 0 || (!t.title.length && !t.body.length);
+}"""
+
+# A pilot who is in the fight only as a killmail's victim: no log saw them do or take anything.
+QUIET_PILOT = "pilot:p:Pilot 073"
+
+# The first stretch of so many buckets without a value in any line but with a death, as fractions of the plot's width.
+QUIET_STRETCH_JS = """(length) => {
+    const r = window.fightlog.lastResult();
+    const lines = window.fightlog.chart().data.datasets.map((d) => d.data);
+    for (let i = 0; i + length <= r.labels.length; i++) {
+        const [first, last] = [r.labels[i], r.labels[i + length - 1] + r.bucket - 1];
+        const quiet = lines.every((data) => data.slice(i, i + length).every((v) => !v));
+        if (quiet && r.kills.some((k) => k.time >= first && k.time <= last)) {
+            return {from: i / (r.labels.length - 1), to: (i + length - 1) / (r.labels.length - 1)};
+        }
+    }
+    return null;
 }"""
 
 SERIES_OFF_JS = """(label) => {
@@ -144,26 +207,29 @@ class BrowserTestCase(TestCase, StaticLiveServerTestCase):
 
     def setUp(self):
         self.client.force_login(self.user)
+        self.js_errors = []
+        self.failed_responses = []
+        self.page = self.new_browser(self.client)
+
+    def new_browser(self, client):
+        """A page in a browser of its own, with nothing stored yet, logged in as the test client's user."""
         context = self.browser.new_context(viewport={"width": 1400, "height": 1000})
         self.addCleanup(context.close)
         context.add_cookies(
             [
                 {
                     "name": settings.SESSION_COOKIE_NAME,
-                    "value": self.client.cookies[settings.SESSION_COOKIE_NAME].value,
+                    "value": client.cookies[settings.SESSION_COOKIE_NAME].value,
                     "url": self.live_server_url,
                 }
             ]
         )
-        self.page = context.new_page()
-        self.page.set_default_timeout(30000)
-        self.js_errors = []
-        self.failed_responses = []
-        self.page.on("pageerror", lambda exc: self.js_errors.append(f"pageerror: {exc}"))
-        self.page.on(
-            "console", lambda msg: self.js_errors.append(f"console: {msg.text}") if msg.type == "error" else None
-        )
-        self.page.on("response", lambda r: self.failed_responses.append(r) if r.status >= 400 else None)
+        page = context.new_page()
+        page.set_default_timeout(30000)
+        page.on("pageerror", lambda exc: self.js_errors.append(f"pageerror: {exc}"))
+        page.on("console", lambda msg: self.js_errors.append(f"console: {msg.text}") if msg.type == "error" else None)
+        page.on("response", lambda r: self.failed_responses.append(r) if r.status >= 400 else None)
+        return page
 
     def tearDown(self):
         # The console's "Failed to load resource" doesn't say which one.
@@ -246,11 +312,19 @@ class FightPageTest(BrowserTestCase):
         boxes = page.locator(".log-toggle")
         n_logs = boxes.count()
         first_id = boxes.first.get_attribute("value")
-        boxes.first.uncheck()
-        page.wait_for_function(f"!new URLSearchParams(location.search).get('logs').split(',').includes('{first_id}')")
+        others = sorted(int(box.get_attribute("value")) for box in boxes.all()[1:])
+        self.assertEqual(page.evaluate(LOGS_JS)["address"], {})
+        with page.expect_request(lambda r: "/analysis/" in r.url) as request:
+            boxes.first.uncheck()
+        page.wait_for_function(f"new URLSearchParams(location.search).get('logs_off') === '{first_id}'")
         page.wait_for_function(f"document.getElementById('analysis-status').textContent.includes('{n_logs - 1} logs')")
+        # The analysis is still asked for by the full list of logs.
+        asked = parse_qs(urlsplit(request.value.url).query)
+        self.assertEqual(sorted(int(i) for i in asked["logs"][0].split(",")), others)
+        self.assertEqual(page.evaluate(LOGS_JS)["active"], others)
         boxes.first.check()
         page.wait_for_function(f"document.getElementById('analysis-status').textContent.includes('{n_logs} logs')")
+        self.assertEqual(page.evaluate(LOGS_JS)["address"], {})
 
     def test_perspective_switch(self):
         self.open_fight()
@@ -402,6 +476,361 @@ class FightPageTest(BrowserTestCase):
         page.wait_for_function("window.fightlog.lastResult().window === null")
         page.wait_for_function(READY_JS)
         self.assertFalse(self.series_off(label))
+
+    def choose(self, perspective: str):
+        """Pick a perspective, and require the page to have loaded and drawn all of it."""
+        self.page.select_option("#perspective", perspective)
+        self.assert_page_drawn()
+
+    def assert_page_drawn(self):
+        self.page.wait_for_function(SETTLED_JS)
+        self.assertRegex(self.page.inner_text("#analysis-status"), r"^\d+ logs · \d+ pilots$")
+        shown = self.page.evaluate(CHART_JS)
+        self.assertEqual((shown["rows"], shown["targets"]), (shown["pilots"], shown["expectedTargets"]))
+        self.assertIn(self.page.locator("#perspective option:checked").inner_text().strip(), shown["caption"])
+        deaths = self.page.evaluate(DEATHS_JS)
+        self.assertEqual(deaths["markers"], deaths["expected"])
+        return shown
+
+    def test_a_pilot_known_only_from_a_killmail_leaves_the_page_working(self):
+        """Nothing to draw but the deaths: the chart has no lines, and everything else still follows."""
+        self.open_fight()
+        page = self.page
+        side = page.input_value("#perspective")
+        self.choose(QUIET_PILOT)
+        self.assertEqual(page.evaluate(CHART_JS)["lines"], 0)
+        deaths = page.evaluate(DEATHS_JS)
+        self.assertGreater(deaths["markers"], 10)
+
+        # The markers answer to the mouse on the empty chart too.
+        left, top = self.chart_origin()
+        spot = deaths["hits"][len(deaths["hits"]) // 2]
+        page.mouse.move(left + spot["x"], top + spot["y"])
+        page.wait_for_selector(".fightlog-death-tip", state="visible")
+
+        self.choose(side)
+        self.assertGreaterEqual(page.evaluate(CHART_JS)["lines"], 3)
+
+        # The choice is remembered: the fight opens with it, and can be switched away from again.
+        self.choose(QUIET_PILOT)
+        page.goto(self.live_server_url + self.fight_url)
+        self.assert_page_drawn()
+        self.assertEqual(page.input_value("#perspective"), QUIET_PILOT)
+        self.choose(side)
+        self.assertGreaterEqual(page.evaluate(CHART_JS)["lines"], 3)
+
+    def test_dragging_across_a_chart_without_lines_zooms_the_page(self):
+        self.open_fight()
+        page = self.page
+        self.choose(QUIET_PILOT)
+        full = page.evaluate(CHART_JS)
+
+        self.drag_across_chart(0.4, 0.8, release=False)
+        self.assertTrue(page.locator(".fightlog-zoom-box").is_visible())
+        self.assertIn("–", page.inner_text(".fightlog-zoom-box"))
+        self.release_drag()
+        zoomed = self.assert_page_drawn()
+        self.assertEqual(zoomed["lines"], 0)
+        self.assertAlmostEqual(zoomed["labels"], full["labels"] * 0.4, delta=2)
+        self.assertGreater(page.evaluate(DEATHS_JS)["markers"], 0)
+
+        page.click("#zoom-reset")
+        self.assertEqual(self.assert_page_drawn(), full)
+
+    def test_zooming_into_a_quiet_stretch_and_back(self):
+        """Two minutes in which the pilot did nothing while others died."""
+        self.open_fight()
+        page = self.page
+        self.choose("pilot:p:Pilot 013")
+        full = page.evaluate(CHART_JS)
+        quiet = page.evaluate(QUIET_STRETCH_JS, 12)
+        self.assertIsNotNone(quiet)
+
+        self.drag_across_chart(quiet["from"], quiet["to"])
+        zoomed = self.assert_page_drawn()
+        self.assertEqual((zoomed["labels"], zoomed["lines"]), (12, 0))
+        self.assertGreater(page.evaluate(DEATHS_JS)["markers"], 0)
+
+        page.click("#zoom-reset")
+        self.assertEqual(self.assert_page_drawn(), full)
+        self.assertGreater(full["lines"], 0)
+
+    def test_tables_and_totals_show_when_the_chart_cannot_be_drawn(self):
+        self.open_fight()
+        page = self.page
+        side = page.input_value("#perspective")
+        # Fails half-way, when the new chart already holds the canvas.
+        page.evaluate(
+            "() => { window.RealChart = window.Chart; window.Chart = class extends window.RealChart {"
+            " constructor(...args) { super(...args); throw new Error('no ink'); } }; }"
+        )
+        page.select_option("#perspective", "pilot:p:Pilot 013")
+        page.wait_for_function(SETTLED_JS)
+        self.assertRegex(page.inner_text("#analysis-status"), r"\d+ pilots · Couldn't draw the chart \(no ink\)\.$")
+        shown = page.evaluate(CHART_JS)
+        self.assertIsNone(shown["lines"])
+        self.assertIn("Pilot 013", shown["caption"])
+        self.assertEqual((shown["rows"], shown["targets"]), (shown["pilots"], shown["expectedTargets"]))
+        self.assertTrue(page.is_hidden("#death-legend"))
+
+        # Dragging where the chart was does nothing, and the next one that works is drawn as usual.
+        box = page.locator("#timeline").bounding_box()
+        page.mouse.move(box["x"] + box["width"] * 0.3, box["y"] + box["height"] * 0.5)
+        page.mouse.down()
+        page.mouse.move(box["x"] + box["width"] * 0.6, box["y"] + box["height"] * 0.5, steps=4)
+        page.mouse.up()
+        self.assertTrue(page.is_hidden("#zoom-bar"))
+        page.evaluate("() => { window.Chart = window.RealChart; }")
+        self.choose(side)
+        self.assertGreaterEqual(page.evaluate(CHART_JS)["lines"], 3)
+        self.assertTrue(page.is_visible("#death-legend"))
+
+
+class LogChoiceTest(BrowserTestCase):
+    """Which logs a visitor sees when the fight's logs change between visits."""
+
+    @classmethod
+    def setUpTestData(cls):
+        cls.user = fleet_owner(permissions=ALL_PERMS)
+        cls.other_user = make_user("viewer", [(91234567, "Some Viewer")])
+        with offline():
+            ingest_fixture(cls.user, FIVE_LOGS[:3])
+        cls.fight = main_fight()
+        cls.fight_url = reverse("fightlog:fight", args=[cls.fight.pk])
+        cls.logs = sorted(cls.fight.engagements.values_list("log", flat=True).distinct())
+
+    def setUp(self):
+        # Results are kept by the fight's version, and each test takes it through the same numbers with other logs.
+        version = mock.patch("fightlog.services.analysis.RESULT_VERSION", uuid4().hex)
+        version.start()
+        self.addCleanup(version.stop)
+        clear_lru()
+        self.addCleanup(clear_lru)
+        super().setUp()
+
+    def visit(self, query: str = "", page=None) -> dict:
+        page = page or self.page
+        page.goto(self.live_server_url + self.fight_url + query)
+        return self.shown(page)
+
+    def shown(self, page=None) -> dict:
+        page = page or self.page
+        page.wait_for_function(READY_JS)
+        view = page.evaluate(LOGS_JS)
+        self.assertEqual(view["ticked"], view["active"])
+        return view
+
+    def switch(self, log_id: int, on: bool) -> dict:
+        self.page.set_checked(f".log-toggle[value='{log_id}']", on)
+        return self.shown()
+
+    def upload_another(self) -> int:
+        """Someone uploads the next log of the fight, and it is processed."""
+        before = set(CombatLog.objects.values_list("pk", flat=True))
+        name = FIVE_LOGS[len(before)]
+        # The live server's threads use this thread's database connection.
+        with OneRequestAtATime.lock, offline(), self.captureOnCommitCallbacks(execute=True):
+            response = self.client.post(
+                reverse("fightlog:api_upload"),
+                {"file": SimpleUploadedFile(fixture_filename(name), fixture_bytes(name))},
+            )
+        self.assertEqual(response.status_code, 200, response.content)
+        self.fight.refresh_from_db()
+        self.assertTrue(self.fight.is_built)
+        (new,) = set(self.fight.engagements.values_list("log", flat=True)) - before
+        return new
+
+    def set_excluded(self, log_id: int, excluded: bool):
+        with OneRequestAtATime.lock:
+            CombatLog.objects.filter(pk=log_id).update(excluded=excluded)
+
+    def click_and_rebuild(self, log_id: int, prompt: str | None = None) -> dict:
+        """The button in the log's row; what the page shows right after it, and again after the rebuild it starts."""
+        page = self.page
+        if prompt is not None:
+            page.once("dialog", lambda dialog: dialog.accept(prompt))
+        with self.captureOnCommitCallbacks() as rebuilds:
+            with page.expect_navigation():
+                page.click(f"tr[data-log-id='{log_id}'] button")
+            before = self.shown()
+        self.assertEqual(len(rebuilds), 1)
+        # The page reloads by itself when the fight is built.
+        with page.expect_navigation():
+            with OneRequestAtATime.lock, offline():
+                rebuilds[0]()
+        after = self.shown()
+        self.assertEqual(page.locator("#build-banner").count(), 0)
+        self.assertEqual((after["active"], after["damage"]), (before["active"], before["damage"]))
+        return after
+
+    def test_a_returning_viewer_sees_logs_uploaded_after_the_first_visit(self):
+        first = self.visit()
+        self.assertEqual(first["active"], self.logs)
+        new = self.upload_another()
+        second = self.visit()
+        self.assertEqual(second["active"], [*self.logs, new])
+        self.assertGreater(second["damage"], first["damage"])
+        # A link to a view with nothing switched says nothing about logs.
+        self.assertEqual((first["address"], second["address"]), ({}, {}))
+
+    def test_a_full_list_saved_by_an_older_version_is_forgotten(self):
+        self.visit()
+        self.page.evaluate(
+            "([key, state]) => localStorage.setItem(key, JSON.stringify(state))",
+            [
+                f"fightlog-fight-{self.fight.pk}",
+                {"logs": self.logs[:1], "perspective": f"log:{self.logs[1]}", "bucket": 30, "nonShips": True},
+            ],
+        )
+        view = self.visit()
+        self.assertEqual(view["active"], self.logs)
+        self.assertEqual((view["address"], view["saved"]), ({}, NOTHING_SAVED))
+        # The viewer's other choices stay.
+        self.assertEqual(self.page.input_value("#perspective"), f"log:{self.logs[1]}")
+        self.assertEqual(self.page.input_value("#bucket"), "30")
+        self.assertTrue(self.page.is_checked("#non-ships"))
+
+    def test_a_log_switched_off_stays_off_and_later_logs_come_in(self):
+        off, *rest = self.logs
+        self.visit()
+        self.assertEqual(self.switch(off, on=False)["active"], rest)
+        link = "?" + urlsplit(self.page.url).query
+        new = self.upload_another()
+        view = self.visit()
+        self.assertEqual(view["active"], [*rest, new])
+        self.assertEqual(view["address"], {"logs_off": str(off)})
+
+        # The link sent before the upload gives someone else the same view, for that visit only.
+        client = Client()
+        client.force_login(self.other_user)
+        page = self.new_browser(client)
+        self.assertEqual(self.visit(link, page)["active"], [*rest, new])
+        self.assertEqual(self.visit(page=page)["active"], [*self.logs, new])
+
+    def test_excluding_a_log_shows_the_curator_the_new_numbers_at_once(self):
+        log_id, *rest = self.logs
+        before = self.visit()
+        view = self.click_and_rebuild(log_id, prompt="bad clock")
+        self.assertEqual(view["active"], rest)
+        self.assertLess(view["damage"], before["damage"])
+        self.assertEqual(view["address"], {})
+        self.assertEqual(CombatLog.objects.get(pk=log_id).excluded_reason, "bad clock")
+
+        # A curator who had a look at the excluded log and then takes it back in can exclude it again.
+        view = self.switch(log_id, on=True)
+        self.assertEqual((view["active"], view["address"]), (self.logs, {"logs_on": str(log_id)}))
+        view = self.click_and_rebuild(log_id)
+        self.assertEqual((view["active"], view["address"], view["damage"]), (self.logs, {}, before["damage"]))
+        self.assertEqual(self.click_and_rebuild(log_id, prompt="bad clock after all")["active"], rest)
+
+    def test_a_log_switched_off_by_the_viewer_and_excluded_by_a_curator_comes_back_with_the_curator(self):
+        log_id, *rest = self.logs
+        self.visit()
+        self.switch(log_id, on=False)
+        self.set_excluded(log_id, True)
+        excluded = self.visit()
+        self.assertEqual(excluded["active"], rest)
+        self.set_excluded(log_id, False)
+        self.assertEqual(self.visit()["active"], self.logs)
+        # Off for everyone, there was no choice of the viewer's own left to keep.
+        self.assertEqual((excluded["address"], excluded["saved"]), ({}, NOTHING_SAVED))
+
+    def test_an_excluded_log_switched_on_by_the_viewer_stays_on_until_the_curator_takes_it_back(self):
+        log_id, *rest = self.logs
+        self.set_excluded(log_id, True)
+        self.assertEqual(self.visit()["active"], rest)
+        self.switch(log_id, on=True)
+        own = self.visit()
+        self.assertEqual(own["active"], self.logs)
+        # On for everyone again, and off again when the curator excludes it once more.
+        self.set_excluded(log_id, False)
+        included = self.visit()
+        self.assertEqual(included["active"], self.logs)
+        self.set_excluded(log_id, True)
+        self.assertEqual(self.visit()["active"], rest)
+        self.assertEqual(own["address"], {"logs_on": str(log_id)})
+        self.assertEqual((included["address"], included["saved"]), ({}, NOTHING_SAVED))
+
+    def test_an_old_link_with_a_list_shows_those_logs_and_is_not_stored(self):
+        *listed, unlisted = self.logs
+        old_link = "?logs=" + ",".join(str(i) for i in listed)
+        view = self.visit(old_link)
+        self.assertEqual(view["active"], listed)
+        self.page.reload()
+        self.assertEqual(self.shown()["active"], listed)
+        self.assertEqual(self.visit()["active"], self.logs)
+        self.assertEqual((view["address"], view["saved"]), ({"logs_off": str(unlisted)}, NOTHING_SAVED))
+
+        # A list stays a list when a log is added; what the address bar turned it into takes the new log in.
+        new = self.upload_another()
+        self.assertEqual(self.visit(old_link)["active"], listed)
+        self.assertEqual(self.visit(f"?logs_off={unlisted}")["active"], [*listed, new])
+
+    def test_switching_a_log_in_a_linked_view_stores_that_log_only(self):
+        first, second, third = self.logs
+        self.visit(f"?logs={first},{second}")
+        view = self.switch(first, on=False)
+        self.assertEqual(view["active"], [second])
+        self.assertEqual(self.visit()["active"], [second, third])
+        self.assertEqual(view["address"], {"logs_off": f"{first},{third}"})
+
+    def test_a_reload_keeps_the_view_of_a_link_to_all_logs(self):
+        """...for a viewer who switched a log off, too."""
+        self.visit()
+        self.switch(self.logs[0], on=False)
+        self.assertEqual(self.visit("?logs=" + ",".join(str(i) for i in self.logs))["active"], self.logs)
+        self.page.reload()
+        self.assertEqual(self.shown()["active"], self.logs)
+        self.assertEqual(self.visit()["active"], self.logs[1:])
+
+    def test_logs_that_no_longer_exist_are_ignored(self):
+        first, *rest = self.logs
+        for query, active, address in (
+            ("?logs=99999", self.logs, {}),
+            (f"?logs=99999,{first}", [first], {"logs_off": ",".join(str(i) for i in rest)}),
+            ("?logs_off=99999", self.logs, {}),
+            ("?logs_on=99999", self.logs, {}),
+            (f"?logs_off=99999,{first},x", rest, {"logs_off": str(first)}),
+        ):
+            with self.subTest(query=query):
+                view = self.visit(query)
+                self.assertEqual(view["active"], active)
+                self.assertEqual((view["address"], view["saved"]), (address, NOTHING_SAVED))
+
+    def test_a_link_from_a_viewer_who_switched_nothing_shows_the_default(self):
+        """...also to one who did, and keeps doing so on a reload."""
+        self.visit()
+        link = "?" + urlsplit(self.page.url).query
+        self.switch(self.logs[0], on=False)
+        self.assertEqual(self.visit(link)["active"], self.logs)
+        self.page.reload()
+        self.assertEqual(self.shown()["active"], self.logs)
+        self.assertEqual(self.visit()["active"], self.logs[1:])
+
+    def test_a_log_switched_off_stays_off_when_no_other_is_left(self):
+        off, *rest = self.logs
+        self.visit()
+        self.switch(off, on=False)
+        for log_id in rest:
+            self.set_excluded(log_id, True)
+        view = self.visit()
+        self.assertEqual((view["active"], view["damage"]), ([], 0))
+
+    def test_with_every_log_off_the_boxes_stay_empty(self):
+        self.visit()
+        page = self.page
+        for log_id in self.logs:
+            with page.expect_request(lambda r: "/analysis/" in r.url) as request:
+                page.uncheck(f".log-toggle[value='{log_id}']")
+            page.wait_for_function(READY_JS)
+        self.assertEqual(parse_qs(urlsplit(request.value.url).query, keep_blank_values=True)["logs"], [""])
+        for _ in range(2):
+            view = page.evaluate(LOGS_JS)
+            self.assertEqual(view["ticked"], [])
+            self.assertEqual((view["active"], view["damage"]), ([], 0))
+            page.reload()
+            page.wait_for_function(READY_JS)
+        self.assertEqual(view["address"], {"logs_off": ",".join(str(i) for i in self.logs)})
 
 
 class FightListTest(BrowserTestCase):

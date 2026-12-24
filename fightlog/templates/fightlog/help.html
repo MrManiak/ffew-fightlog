@@ -13,8 +13,16 @@
             neuts, jams and tackle — names them with your <strong>overview ship label</strong>. If your label shows only the ship type,
             those lines read <code>remote shield boosted by Loki</code>, and nobody can tell which Loki it was.</p>
         <ul>
-            <li>Any label that includes the <strong>pilot name</strong> works. The client's stock label does
+            <li>Any label that shows the <strong>ship type</strong> and the <strong>pilot name</strong> works. The client's stock label does
                 (<code>Sabre &lt;ALLY&gt;[CORP] Pilot</code>), so if you never changed it, you're fine.</li>
+            <li>The order is up to you, and so are the brackets — <code>[ ]</code>, <code>( )</code> or <code>&lt; &gt;</code> — as long as
+                the corp and alliance tickers are in some: <code>Sabre [Pilot] [CORP]</code> and <code>[CORP] Pilot (Sabre)</code> both work.</li>
+            <li>What can't work: a label without the ship type or without the pilot name, tickers without brackets, other signs such as <code>|</code> or <code>{ }</code>, a pilot name followed by
+                the ship type with no bracket anywhere (<code>Pilot Sabre</code> reads like the name of an NPC), and the ship's own name anywhere but
+                in quotes at the end.</li>
+            <li>A name of five letters or fewer looks just like a ticker. If every name in a log is that short, only the usual order is safe:
+                ship type, tickers, pilot name.</li>
+            <li>If a log's label can't be read, <em>My logs</em> says so next to that log.</li>
             <li>The label lives in the overview settings (Overview → settings → <em>Ships</em> / label options).
                 It is stored per EVE account and shared by that account's characters, and importing an overview profile can replace it.</li>
             <li>If your alliance shares an overview profile, the easiest fix is a profile whose ship label includes pilot, corp and alliance.</li>
@@ -46,7 +54,7 @@
             <li><strong>Dmg to missiles</strong> is damage dealt to players' missiles in flight, mostly by smartbombs (bombs and probes in flight count too).
                 It is never part of <em>Dmg out</em>: it has its own column, its own tile above the timeline and its own line on it, all shown
                 only when the fight has any. Missiles fired by NPCs aren't counted.</li>
-            <li><strong>Unknown &lt;ship&gt;</strong> rows are ship-only labels that couldn't be matched to a pilot. A curator can attribute them.</li>
+            <li><strong>Unknown &lt;ship&gt;</strong> rows are actions behind a ship-only label that no log could name. A curator can attribute them.</li>
             <li><strong>Likely friendly</strong>: a group that only exchanged smartbomb hits with us in both directions. It stays on Unknown
                 until killmails, an ally setting or a curator places it — smartbombs hit friend and foe alike, so they're never evidence.</li>
             <li><strong>System</strong>: from zKillboard killmails first, then from a log's last system line if no wormhole could have

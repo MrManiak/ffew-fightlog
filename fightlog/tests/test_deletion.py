@@ -264,12 +264,13 @@ class ReparseTest(DeletionTestCase):
         self.fight.refresh_from_db()
         self.assertEqual(f"{self.fight.end_at:%H:%M}", "21:31")
 
-    def test_a_visible_half_of_a_split_wins_over_a_deleted_half(self):
+    def test_a_deleted_half_of_a_split_stays_deleted_and_the_other_half_visible(self):
         log = self.upload(combat_log("Pilot 013", ("21:50:", "E[V](Rifter)"), hits=20), 90000013)
         visible = Fight.objects.get(engagements__log=log)
-        self.delete(curation.split_fight(visible, visible.start_at + timedelta(seconds=5), self.user))
+        deleted = self.delete(curation.split_fight(visible, visible.start_at + timedelta(seconds=5), self.user))
         ingest.process_log(log)
-        self.assertFalse(log.engagements.get().fight.is_deleted)
+        self.assertEqual(list(log.engagements.values_list("fight", "event_count")), [(visible.pk, 5), (deleted.pk, 15)])
+        self.assertEqual([e.fight.is_deleted for e in log.engagements.all()], [False, True])
 
     def test_a_purge_during_a_reparse_is_final(self):
         parse = ingest.parse_log
