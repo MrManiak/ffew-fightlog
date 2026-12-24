@@ -16,7 +16,8 @@
             <td class="text-nowrap">{{ log.session_started_at|date:"Y-m-d H:i" }}</td>
             <td>{{ log.listener_name }}</td>
             <td>{{ log.get_status_display }}{% if log.status_message %} <span class="small text-body-secondary">— {{ log.status_message }}</span>{% endif %}
-                {% if log.status == "no_pvp" and log.purge_after %}<span class="small text-body-secondary">({% translate "kept until" %} {{ log.purge_after|date:"Y-m-d" }})</span>{% endif %}</td>
+                {% if log.status == "no_pvp" and log.purge_after %}<span class="small text-body-secondary">({% translate "kept until" %} {{ log.purge_after|date:"Y-m-d" }})</span>{% endif %}
+                {% if log.label_warning %}<div class="small text-warning-emphasis">{{ log.label_warning }} <a href="{% url 'fightlog:help' %}">{% translate "Which labels work?" %}</a></div>{% endif %}</td>
             <td>{% for f in log.fight_list %}
                 {% if not f.is_deleted %}<a class="d-block" href="{{ f.get_absolute_url }}">{{ f.title }}</a>
                 {% else %}<span class="d-block small text-body-secondary">{% if can_curate %}<a href="{{ f.get_absolute_url }}">{{ f.title }}</a> — {% endif %}{% blocktranslate with until=f.purge_after|date:"Y-m-d" %}in a deleted fight, gone for good after {{ until }}{% endblocktranslate %}</span>{% endif %}

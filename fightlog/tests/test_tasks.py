@@ -95,7 +95,11 @@ class TaskTest(TestCase):
     def test_link_zkill_retries(self):
         fight = Fight.objects.create(title="x", start_at=timezone.now(), end_at=timezone.now())
         with mock.patch("fightlog.app_settings.FIGHTLOG_ZKB_ENABLED", True):
-            for exc in (zkb.ZkbRateLimited(timezone.now().timestamp() + 5), requests.ConnectionError("down")):
+            for exc in (
+                zkb.ZkbRateLimited(timezone.now().timestamp() + 5),
+                requests.ConnectionError("down"),
+                LockBusy("zkb"),  # too many other checks were waiting for their turn
+            ):
                 with (
                     mock.patch("fightlog.services.zkb.link_fight", side_effect=exc),
                     mock.patch.object(tasks.link_zkill, "retry", side_effect=Retry()),

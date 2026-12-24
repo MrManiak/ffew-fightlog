@@ -51,9 +51,39 @@
     }
 
     const saved = loadSaved();
+    const allLogs = config.logs.map((l) => l.id);
     const defaultLogs = config.logs.filter((l) => !l.excluded).map((l) => l.id);
+
+    // Log choices are kept as differences from the default (every log that isn't excluded), never as a full list:
+    // the default moves on when someone uploads a log or a curator excludes one, and every view has to follow.
+    function logChanges(logs) {
+        return {
+            off: defaultLogs.filter((id) => !logs.includes(id)),
+            on: logs.filter((id) => !defaultLogs.includes(id)),
+        };
+    }
+
+    function withChanges(off, on) {
+        return allLogs.filter((id) => (defaultLogs.includes(id) ? !off.includes(id) : on.includes(id)));
+    }
+
+    // The logs the address asks for, or null when it asks for nothing: a plain visit, which goes by the viewer's choice.
+    function logsFromUrl() {
+        const ids = (name) => (params.get(name) || "").split(",").filter(Boolean).map(Number);
+        if (params.has("logs")) {
+            // Older links name every log to show. When none of those exist any more, the link says nothing.
+            const listed = ids("logs");
+            const left = allLogs.filter((id) => listed.includes(id));
+            return left.length || !listed.length ? left : null;
+        }
+        // The page writes every choice into the address, so one that says nothing about logs means the default.
+        return window.location.search ? withChanges(ids("logs_off"), ids("logs_on")) : null;
+    }
+
+    // The viewer's own choice, which is what gets stored. A link can show other logs without changing it.
+    let ownLogs = withChanges(saved.logsOff || [], saved.logsOn || []);
     const state = {
-        logs: params.has("logs") ? params.get("logs").split(",").filter(Boolean).map(Number) : saved.logs || defaultLogs,
+        logs: logsFromUrl() || ownLogs,
         perspective: params.get("perspective") || saved.perspective || config.defaultPerspective,
         bucket: Number(params.get("bucket") || saved.bucket || 10),
         nonShips: (params.get("non_ships") || (saved.nonShips ? "1" : "0")) === "1",
@@ -81,21 +111,32 @@
         });
     }
 
-    function query(extra = {}) {
-        const q = new URLSearchParams({
-            logs: state.logs.join(","),
+    function viewParams() {
+        return {
             perspective: state.perspective,
             bucket: String(state.bucket),
             non_ships: state.nonShips ? "1" : "0",
             ...(state.window ? { from: String(state.window[0]), to: String(state.window[1]) } : {}),
-            ...extra,
-        });
-        return q.toString();
+        };
+    }
+
+    // For the JSON API, which gets the full list of logs.
+    function query(extra = {}) {
+        return new URLSearchParams({ logs: state.logs.join(","), ...viewParams(), ...extra }).toString();
     }
 
     function persist() {
-        save({ ...state, window: undefined });
-        const url = `${window.location.pathname}?${query()}`;
+        const own = logChanges(ownLogs);
+        save({ ...state, logs: undefined, window: undefined, logsOff: own.off, logsOn: own.on });
+        const shown = logChanges(state.logs);
+        const logParams = {};
+        if (shown.on.length) {
+            logParams.logs_on = shown.on.join(",");
+        }
+        if (shown.off.length) {
+            logParams.logs_off = shown.off.join(",");
+        }
+        const url = `${window.location.pathname}?${new URLSearchParams({ ...logParams, ...viewParams() })}`;
         window.history.replaceState(null, "", url);
     }
 
@@ -319,6 +360,15 @@
         return series;
     }
 
+    // Frees the canvas, also from a chart that failed while it was being built: a canvas takes only one.
+    function dropChart() {
+        const attached = window.Chart.getChart(el("timeline"));
+        if (attached) {
+            attached.destroy();
+        }
+        chart = null;
+    }
+
     function renderChart(result) {
         const ctx = el("timeline");
         if (!window.Chart || !ctx) {
@@ -331,8 +381,8 @@
             chart.data.datasets.forEach((dataset, i) => {
                 hiddenSeries[chart.isDatasetVisible(i) ? "delete" : "add"](dataset.key);
             });
-            chart.destroy();
         }
+        dropChart();
         const datasets = SERIES.filter(([key]) => (series[key] || []).some((v) => v)).map(([key, label, color]) => ({
             key,
             label,
@@ -363,6 +413,8 @@
                 // No series tooltip while a time window is dragged or a death is hovered: it would cover them.
                 plugins: { tooltip: { filter: () => !drag && deaths.hovered === null } },
                 scales: {
+                    // Without a dataset Chart.js adds no x scale of its own, and the deaths and dragging need one.
+                    x: { type: "category" },
                     amount: { position: "left", beginAtZero: true, title: { display: true, text: "HP / GJ" } },
                     count: { position: "right", beginAtZero: true, grid: { drawOnChartArea: false }, title: { display: true, text: "count" } },
                 },
@@ -538,11 +590,20 @@
                 renderTotals(result);
                 return;
             }
-            renderChart(result);
+            let chartError = "";
+            try {
+                renderChart(result);
+            } catch (err) {
+                // The numbers below don't depend on the chart.
+                dropChart();
+                renderDeathLegend([]);
+                chartError = ` · Couldn't draw the chart (${err.message}).`;
+            }
             renderTotals(result);
             renderTables(result);
             renderTargets(result);
-            el("analysis-status").textContent = `${result.active_logs.length} logs · ${result.pilots.length} pilots`;
+            el("analysis-status").textContent =
+                `${result.active_logs.length} logs · ${result.pilots.length} pilots${chartError}`;
         } catch (err) {
             el("analysis-status").textContent = `Couldn't load the analysis (${err.message}).`;
         }
@@ -694,7 +755,7 @@
         canvas.setPointerCapture(e.pointerId);
     });
     canvas.addEventListener("pointermove", (e) => {
-        if (!drag) {
+        if (!drag || !chart) {
             return;
         }
         const area = chart.chartArea;
@@ -719,7 +780,7 @@
         drag = null;
         zoomBox.hidden = true;
         canvas.style.cursor = "crosshair";
-        if (apply && Math.abs(x1 - x0) >= DRAG_MIN_PX) {
+        if (apply && chart && Math.abs(x1 - x0) >= DRAG_MIN_PX) {
             lastDragEnd = performance.now();
             state.window = windowFor(x0, x1);
             refresh();
@@ -738,7 +799,9 @@
     });
     document.querySelectorAll(".log-toggle").forEach((box) => {
         box.addEventListener("change", () => {
-            state.logs = Array.from(document.querySelectorAll(".log-toggle:checked")).map((b) => Number(b.value));
+            const flip = (logs) => allLogs.filter((id) => (id === Number(box.value) ? box.checked : logs.includes(id)));
+            ownLogs = flip(ownLogs);
+            state.logs = flip(state.logs);
             refresh();
         });
     });

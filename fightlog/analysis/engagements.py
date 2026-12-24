@@ -1,5 +1,7 @@
 """Split a log's PvP events into engagements (technical plan §4.4)."""
 
+from itertools import groupby
+
 from fightlog.parser import ActorKind, Event, Flag, ParsedLog
 
 from .identity import actor_dict, actor_key, polarity
@@ -60,10 +62,22 @@ def pilot_keys(store: EventStore) -> list[str]:
 
 
 def engagements_for_log(
-    parsed: ParsedLog, log_id: int, gap_seconds: int, min_events: int, skip_ranges=()
+    parsed: ParsedLog, log_id: int, gap_seconds: int, min_events: int, skip_ranges=(), known=(), seen_until=None
 ) -> list[EventStore]:
-    """``skip_ranges``: [start, end] epoch pairs (inclusive) whose events are left out."""
-    events = parsed.events
-    if skip_ranges:
-        events = [e for e in events if not any(lo <= e.t <= hi for lo, hi in skip_ranges)]
-    return [build_store(group, log_id, parsed.listener) for group in split_engagements(events, gap_seconds, min_events)]
+    """``skip_ranges``: [start, end] epoch pairs (inclusive) whose events are left out. What is next to them in the
+    same stretch belongs to the same fight, so it only counts where the log still has an engagement (``known``, pairs
+    like the others), or where it goes on after ``seen_until``, the last event before a longer copy came in."""
+
+    def within(ranges, start: int, end: int) -> bool:
+        return any(lo <= end and hi >= start for lo, hi in ranges)
+
+    def counts(run: list[Event]) -> bool:
+        new = seen_until is not None and run[-1].t > seen_until and len(run) >= min_events
+        return new or within(known, run[0].t, run[-1].t)
+
+    groups = []
+    for group in split_engagements(parsed.events, gap_seconds, min_events):
+        runs = [(skip, list(run)) for skip, run in groupby(group, key=lambda e: within(skip_ranges, e.t, e.t))]
+        whole = len(runs) == 1
+        groups += [run for skip, run in runs if not skip and (whole or counts(run))]
+    return [build_store(group, log_id, parsed.listener) for group in groups]
