@@ -21,7 +21,9 @@ from fightlog.services import deletion, ingest, zkb
 from fightlog.services.fights import bump_versions
 from fightlog.services.rebuild import FightRebuilder
 
-from .test_kills import Evening, at
+from .test_deletion import combat_log
+from .test_kills import Evening, at, killmail
+from .test_sides import esi_down
 from .utils import (
     ALL_PERMS,
     FIVE_LOGS,
@@ -381,6 +383,118 @@ class PassingErrorTest(TestCase):
             self.evening.run()
         fight.refresh_from_db()
         self.assertTrue(fight.is_built)
+
+
+class LookupTest(TestCase):
+    """ESI doesn't answer while a fight is built. One of ours shot Pilot 002, who died of it."""
+
+    @classmethod
+    def setUpTestData(cls):
+        cls.user = fleet_owner(permissions=ALL_PERMS)
+
+    def setUp(self):
+        cache.clear()
+        self.client.force_login(self.user)
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        killmails = [killmail(1, "20:19:05", 2, 1)]
+        killmails[0]["victim"].update(corporation_id=98808057, alliance_id=99015161)
+        self.evening = stack.enter_context(Evening(self, at("22:30"), killmails).active())
+
+    def upload(self, pilot: int = 1) -> None:
+        name = f"20261025_195145_{90000000 + pilot}.txt"
+        self.evening.upload(name, combat_log(f"Pilot {pilot:03}", ("20:19:", "Pilot 002[SH-R](Rifter)")))
+
+    def fight(self) -> Fight:
+        return Fight.objects.get()
+
+    def has_note(self) -> bool:
+        return 'id="lookups-banner"' in self.client.get(self.fight().get_absolute_url()).content.decode()
+
+    def rebuilds(self) -> list[str]:
+        return [f"{when:%H:%M}" for when, task, _ in self.evening.ran if task == "rebuild_fight"]
+
+    def test_a_fight_is_completed_when_esi_is_back(self):
+        with esi_down():
+            self.upload()
+            self.evening.run(until=at("22:50"))
+        enemy = self.fight().participants.get(name="Pilot 002")
+        self.assertEqual((enemy.character_id, enemy.alliance_ticker), (None, ""))
+        self.assertFalse(self.fight().fight_killmails.exists())
+        self.assertTrue(self.has_note())
+        self.evening.run(until=at("23:30"))
+        enemy = self.fight().participants.get(name="Pilot 002")
+        self.assertEqual((enemy.character_id, enemy.alliance_ticker), (90000002, "-PS-"))
+        # The checks so far found nothing, because they knew nobody. The next is made at once.
+        self.assertEqual(self.fight().fight_killmails.count(), 1)
+        self.assertFalse(self.has_note())
+        rebuilds = self.rebuilds()
+        self.evening.run()
+        self.assertEqual(self.rebuilds(), rebuilds)
+
+    def test_a_fight_from_before_the_upgrade_is_completed_by_the_reparse(self):
+        """Version 0.3.0 didn't note that something was missing."""
+        with esi_down():
+            self.upload()
+            self.evening.run()
+        fight = self.fight()
+        del fight.summary["lookups_missing_since"]
+        fight.save()
+        bump_versions([fight.pk])
+        tasks.rebuild_fight.apply_async(args=[fight.pk])
+        self.evening.run()
+        self.assertEqual(self.fight().fight_killmails.count(), 1)
+
+    def test_a_long_outage_is_left_to_the_daily_task(self):
+        with esi_down():
+            self.upload()
+            self.evening.run()
+            rebuilds = self.rebuilds()
+            self.assertEqual(rebuilds[:6], ["22:30", "22:35", "22:40", "22:50", "23:10", "23:51"])
+            self.assertLess(len(rebuilds), 16)
+            tasks.purge_expired_logs.run()
+            self.evening.run()
+            self.assertEqual(len(self.rebuilds()), len(rebuilds) + 1)
+        self.assertTrue(self.has_note())
+        tasks.purge_expired_logs.run()
+        self.evening.run()
+        self.assertFalse(self.has_note())
+        self.assertEqual(self.fight().fight_killmails.count(), 1)
+        ran = len(self.evening.ran)
+        tasks.purge_expired_logs.run()
+        self.evening.run()
+        self.assertNotIn("rebuild_fight", [task for _, task, _ in self.evening.ran[ran:]])
+
+    def test_a_new_log_does_not_wait_for_the_next_try(self):
+        with esi_down():
+            self.upload()
+            self.evening.run(until=at("22:51"))  # the next try is 20 minutes away
+            self.upload(6)
+            self.evening.run(until=at("22:52"))
+            self.assertEqual(self.fight().summary["logs"], 2)
+            self.assertEqual([task.name for _, _, task, _, _ in self.evening.queue].count(tasks.retry_lookups.name), 1)
+
+    def test_an_old_answer_about_a_corporation_is_good_enough(self):
+        self.upload()
+        self.evening.run()
+        self.evening.now += timedelta(days=10)
+        with esi_down():
+            bump_versions([self.fight().pk])
+            tasks.rebuild_fight.apply_async(args=[self.fight().pk])
+            self.evening.run()
+        self.assertFalse(self.has_note())
+
+    def test_a_deleted_fight_is_not_tried_again(self):
+        with esi_down():
+            self.upload()
+            self.evening.run(until=at("22:31"))
+            fight = self.fight()
+            deletion.delete_fight(fight, self.user)
+            rebuilds = self.rebuilds()
+            self.evening.run()
+            tasks.purge_expired_logs.run()
+            self.evening.run()
+        self.assertEqual(self.rebuilds(), rebuilds)
 
 
 class LeftBehindTest(TestCase):

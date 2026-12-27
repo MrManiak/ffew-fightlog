@@ -37,12 +37,22 @@ Numbers of existing fights can change with the re-parse, because most of the fix
   - Deleting a log in the Django admin left its fights unchanged, with that log's pilots and numbers. They are now rebuilt, and the deletion is in their history.
 - **Sides**
   - One registered pilot in an enemy alliance made that whole alliance friendly. Now only that pilot is friendly, and the alliance is placed by who shot whom. Alliances that fought beside us still come along with their registered pilots.
+- **Names, corporations and alliances**
+  - When EVE's API (ESI) didn't answer while a fight was built, the fight stayed without alliances and kills for good, and the page didn't say so. It is now built again after 5 minutes, then at growing intervals for 6 hours, and after that once a day. Until then the page says that something is missing. The re-parse completes fights that were left like that.
+  - Pilots first seen on a killmail had no corporation or alliance in later fights for 30 days. The title then named the wrong enemy, and a search for the alliance didn't find the fight.
 - **Who did what**
   - When a pilot logged in again during a fight and uploaded both logs, part of what they did was counted twice.
   - Reps and ewar from the time between a pilot's two logs could be credited to somebody else, as if the pilot's log had covered that time.
+- **Numbers on the fight page**
+  - Damage that pilots took from their own side was nowhere to be found. It has its own *FF in* column in the pilot tables now, a *Friendly fire* column in Targets and a list in the pilot pop-up. *Dmg in* still counts damage from other sides only, and the *FF* column is now called *FF out*.
+  - Seen from one pilot, the *Friendly fire* tile added up what the pilot dealt and took. It shows the two apart.
+  - Targets marked survivors as *died* when they lost a ship after the fight or outside the selected window, and counted reps from after the last hit. It lists up to 100 pilots now instead of 50, because pilots who were only hit by their own side are in it too.
+  - The pilot pop-up of a drone listed damage that the tables leave out.
 - **Kills**
   - One friendly pilot in an enemy alliance brought that alliance's kills in other systems into the fight, and could even give it the wrong system. This changes new checks only: fights that were already checked keep their kills.
   - After about 25 minutes of zKillboard trouble, a fight's later kill checks were cancelled, so kills could be missing.
+  - A roam before the fight was linked to it as related kills, sometimes for hours back. Related kills now reach back half an hour at most, as documented.
+  - Everyone on a related kill was listed and counted as a pilot of the fight. Now only those on the fight's own kills are. The kill list still names who was lost.
 
 ## [0.3.0] - 2026-12-27
 

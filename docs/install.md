@@ -210,7 +210,7 @@ Both queue Celery tasks unless `--sync` is given. The admin pages for fights and
 
 With `--sync` the command does the work itself. A log or fight that fails is named and doesn't stop the others, and the command then ends with an error (exit code 1).
 
-The daily `purge_expired_logs` task from step 2 also picks up what a crash or an outage left undone: logs that never finished parsing, fights that are still "being rebuilt" and missed zKillboard checks. To not wait for it, run `fightlog_reparse` for the logs or `fightlog_rebuild` for the fights.
+The daily `purge_expired_logs` task from step 2 also picks up what a crash or an outage left undone: logs that never finished parsing, fights that are still "being rebuilt", fights that miss answers from ESI and missed zKillboard checks. To not wait for it, run `fightlog_reparse` for the logs or `fightlog_rebuild` for the fights.
 
 ## Uninstalling
 

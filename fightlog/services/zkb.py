@@ -181,6 +181,20 @@ def _characters(km: dict) -> set[int]:
     return ids
 
 
+def _related_reach(first: datetime, last: datetime, others: list[datetime]) -> tuple[datetime, datetime]:
+    """How far out related kills are taken: a margin past the core window, and in the next round past those found.
+
+    The limits are set once per round. If each kill moved them, one round would follow a whole evening of kills.
+    """
+    margin = timedelta(minutes=app_settings.FIGHTLOG_ZKB_EXPANSION_MINUTES)
+    reach = first, last
+    for _ in range(app_settings.FIGHTLOG_ZKB_EXPANSION_ROUNDS):
+        reach = first - margin, last + margin
+        found = [when for when in others if reach[0] <= when <= reach[1]]
+        first, last = min([first, *found]), max([last, *found])
+    return reach
+
+
 def select_kills(kms: list[dict], participant_ids: set[int], start: datetime, end: datetime):
     """(core, related, system_id) per technical plan §6 steps 3–5."""
     by_id = {km["killmail_id"]: km for km in kms if km.get("killmail_id") and _km_time(km)}
@@ -195,20 +209,13 @@ def select_kills(kms: list[dict], participant_ids: set[int], start: datetime, en
     related = {kid: km for kid, km in core.items() if system_id and km.get("solar_system_id") != system_id}
     for kid in related:
         core.pop(kid)
-    window = list(core_window)
-    margin = timedelta(minutes=app_settings.FIGHTLOG_ZKB_EXPANSION_MINUTES)
-    for _ in range(app_settings.FIGHTLOG_ZKB_EXPANSION_ROUNDS):
-        added = False
-        for kid, km in by_id.items():
-            if kid in core or kid in related:
-                continue
-            when = _km_time(km)
-            if window[0] - margin <= when <= window[1] + margin and len(_characters(km) & participant_ids) >= 2:
-                related[kid] = km
-                window = [min(window[0], when), max(window[1], when)]
-                added = True
-        if not added:
-            break
+    others = {
+        kid: km
+        for kid, km in by_id.items()
+        if kid not in core and kid not in related and len(_characters(km) & participant_ids) >= 2
+    }
+    reach = _related_reach(*core_window, [_km_time(km) for km in others.values()])
+    related.update({kid: km for kid, km in others.items() if reach[0] <= _km_time(km) <= reach[1]})
     return core, related, system_id
 
 
@@ -433,19 +440,6 @@ def fights_with_kills_of(fight: Fight) -> list[int]:
         if any(is_theirs(*kill) for kill in shared[other.pk]):
             out.append(other.pk)
     return out
-
-
-def _related_reach(first: datetime, last: datetime, related: list[datetime]) -> tuple[datetime, datetime]:
-    """How far out select_kills takes related kills: a margin past the core window, which each of them widens."""
-    rounds, minutes = app_settings.FIGHTLOG_ZKB_EXPANSION_ROUNDS, app_settings.FIGHTLOG_ZKB_EXPANSION_MINUTES
-    margin = timedelta(minutes=minutes if rounds else 0)
-    for when in sorted(related, reverse=True):
-        if first - margin <= when:
-            first = min(first, when)
-    for when in sorted(related):
-        if when <= last + margin:
-            last = max(last, when)
-    return first - margin, last + margin
 
 
 def drop_stray_kills(fight: Fight) -> None:

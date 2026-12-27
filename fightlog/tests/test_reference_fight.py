@@ -203,6 +203,10 @@ class FiveLogsTest(TestCase):
                 self.assertEqual(total("hits"), row["hits"], label)
                 self.assertEqual(total("misses"), row["misses"], label)
                 self.assertEqual(total("ff"), row["ff_out"], label)
+                hit_by = pilot(self.fight, logs, row["key"], non_ships, perspective, window)
+                for figure, listed in (("ff_in", hit_by["ff_by"]), ("damage_in", hit_by["damaged_by"])):
+                    if len(listed) < 25:  # the pop-up lists no more
+                        self.assertEqual(sum(by["value"] for by in listed), row[figure], label)
                 self.assertEqual(total("missile"), row["missile_out"], label)
                 self.assertEqual(total("non_ship"), 0 if non_ships else row["non_ship_out"], label)
                 checked += bool(weapons)

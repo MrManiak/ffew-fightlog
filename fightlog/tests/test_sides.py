@@ -174,6 +174,14 @@ class TickerTest(SidesTestCase):
         self.assertEqual(where(fight), {"Pilot 006": 0, "Enemy X": 1, "Enemy Y": 1, "Enemy Z": 1})
         self.assertIn("WEFEW vs NEWA", fight.title)
 
+    def test_an_enemy_first_seen_on_a_killmail_has_his_alliance_in_later_fights(self):
+        with days_later(0, Enemy_X="NEWC") as fake:
+            resolve.resolve_character_ids([fake.data["characters"]["Enemy X"]["id"]])
+        with days_later(5, Enemy_X="NEWC"):
+            fight = self.upload("Pilot 001", "Enemy X[NEWC](Rifter)")
+        self.assertEqual(self.who(fight)["Enemy X"], ("NEWC", 98000002, "NEWA", 99000002))
+        self.assertIn("WEFEW vs NEWA", fight.title)
+
     def test_a_recruit_does_not_bring_his_old_alliance_to_our_side(self):
         with offline(), esi(Recruit="OLDC", Enemy_Y="OLDC").patched():
             self.upload("Pilot 001", "Recruit[OLDC](Rifter)", "Enemy Y[OLDC](Rifter)")
@@ -512,7 +520,7 @@ class MoveTest(SidesTestCase):
 
         page, groups = offered()
         self.assertContains(page, "Whole alliance or corporation")
-        self.assertContains(page, f'<option value="{self.ours}">WEFEW (28 pilots) — Friendly')
+        self.assertContains(page, f'<option value="{self.ours}">WEFEW (27 pilots) — Friendly')
         self.assertNotIn("g:c:98754582", groups)
         # An ally listed since the last rebuild already counts.
         FriendlyEntity.objects.create(entity_type="corporation", entity_id=98754582, ticker="YAGAS")
@@ -642,7 +650,7 @@ class MoveTest(SidesTestCase):
         fight = self.rebuild(self.fight)
         self.assertEqual(where(fight), registered)
         group = curation.side_groups(fight)[self.enemies]
-        self.assertEqual((len(group.pilots), group.side_names), (30, "Friendly, Hostile"))
+        self.assertEqual((len(group.pilots), group.side_names), (29, "Friendly, Hostile"))
         self.assertEqual(where(self.move(fight, [enemy.key], self.hostile)), self.before)
         self.assertEqual(where(self.move(fight, [enemy.key], "auto")), registered)
         # A move of his group takes him along.
