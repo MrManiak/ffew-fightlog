@@ -8,13 +8,15 @@ import requests
 from celery.exceptions import Retry
 
 from django.core.management import call_command
+from django.db import OperationalError
 from django.test import TestCase
 from django.utils import timezone
 
 from fightlog import tasks
-from fightlog.locks import LockBusy, cache_lock
+from fightlog.locks import LockBusy, cache_lock, retry_conflicts
 from fightlog.models import CombatLog, DiscordPost, DiscordWebhook, Fight
 from fightlog.services import ingest, zkb
+from fightlog.services.rebuild import FightRebuilder
 
 from .utils import FIVE_LOGS, SAMPLE_LOG, fixture_bytes, fixture_filename, fleet_owner, ingest_fixture, offline
 
@@ -62,7 +64,7 @@ class TaskTest(TestCase):
         with (
             offline(),
             mock.patch("fightlog.app_settings.FIGHTLOG_ZKB_ENABLED", True),
-            mock.patch("fightlog.tasks.link_zkill.apply_async") as link,
+            mock.patch("fightlog.tasks.link_old_fights.apply_async") as link,
         ):
             tasks.rebuild_fight.apply(args=[fight.pk])
         link.assert_called_once()
@@ -150,6 +152,82 @@ class TaskTest(TestCase):
             with self.assertRaises(LockBusy):
                 with cache_lock("x", blocking=False):
                     pass
+
+
+DEADLOCK = OperationalError(1213, "Deadlock found when trying to get lock; try restarting transaction")
+
+
+def fails_once(target, name: str, error: Exception = DEADLOCK):
+    """Have a function do its work and then lose it: the first call ends with ``error``."""
+    original, calls = getattr(target, name), []
+
+    def wrapper(*args, **kwargs):
+        result = original(*args, **kwargs)
+        calls.append(result)
+        if len(calls) == 1:
+            raise error
+        return result
+
+    return mock.patch.object(target, name, wrapper)
+
+
+@mock.patch("fightlog.locks.time.sleep")
+class DeadlockTest(TestCase):
+    """MariaDB rolls one of two transactions back when they wait for each other. Its task runs it again."""
+
+    def setUp(self):
+        self.user = fleet_owner()
+
+    def test_a_rebuild_is_repeated(self, sleep):
+        with offline():
+            ingest_fixture(self.user, [SAMPLE_LOG])
+            fight = Fight.objects.get()
+            pilots = set(fight.participants.values_list("key", flat=True))
+            Fight.objects.filter(pk=fight.pk).update(data_version=fight.data_version + 1)
+            with fails_once(FightRebuilder, "_save_participants"):
+                tasks.rebuild_fight.run(fight.pk)
+        fight.refresh_from_db()
+        self.assertTrue(fight.is_built)
+        self.assertEqual(set(fight.participants.values_list("key", flat=True)), pilots)
+        sleep.assert_called_once()
+
+    def test_a_log_is_processed_again(self, sleep):
+        log = ingest.accept_upload(self.user, fixture_filename(SAMPLE_LOG), fixture_bytes(SAMPLE_LOG)).log
+        with (
+            offline(),
+            fails_once(ingest, "_store_parsed"),
+            mock.patch("fightlog.tasks.notify") as notify,
+            self.captureOnCommitCallbacks(execute=False) as callbacks,
+        ):
+            tasks.process_log(log.pk)
+        log.refresh_from_db()
+        self.assertEqual((log.status, log.status_message), (CombatLog.Status.PARSED, ""))
+        self.assertEqual(log.engagements.count(), 1)
+        self.assertEqual(Fight.objects.count(), 1)
+        self.assertTrue(callbacks)  # the rebuild
+        notify.assert_not_called()
+
+    def test_a_zkillboard_check_is_repeated(self, sleep):
+        with offline():
+            ingest_fixture(self.user, FIVE_LOGS)
+        fight = max(Fight.objects.all(), key=lambda f: f.engagements.count())
+        with (
+            offline(zkb=True),
+            mock.patch("fightlog.app_settings.FIGHTLOG_ZKB_ENABLED", True),
+            fails_once(zkb, "link_fight"),
+            self.captureOnCommitCallbacks(execute=False),
+        ):
+            tasks.link_zkill.run(fight.pk)
+        self.assertTrue(zkb.is_covered(fight))
+
+    def test_what_is_not_repeated(self, sleep):
+        gone_away = OperationalError(2006, "Server has gone away")
+        for error, calls in ((DEADLOCK, 5), (OperationalError(1205, "Lock wait timeout exceeded"), 5), (gone_away, 1)):
+            with self.subTest(error=error):
+                func = mock.Mock(side_effect=error)
+                with self.assertRaises(OperationalError):
+                    retry_conflicts(func, 1, 2)
+                self.assertEqual(func.mock_calls, [mock.call(1, 2)] * calls)
 
 
 class CommandTest(TestCase):

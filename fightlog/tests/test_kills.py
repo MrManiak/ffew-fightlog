@@ -19,6 +19,7 @@ from django.urls import reverse
 from django.utils.dateparse import parse_datetime
 
 from fightlog import app_settings, tasks
+from fightlog.locks import LockBusy, cache_lock
 from fightlog.models import CombatLog, Engagement, Fight, FightKillmail
 from fightlog.services import curation, deletion, ingest, zkb
 from fightlog.services.fights import bump_versions
@@ -61,6 +62,7 @@ class Evening:
         self.posted_after = {}  # killmail ID → how long it took to reach zKillboard, else 5 minutes
         self.on_request = None  # called once, in the middle of the next check
         self.queue, self.order, self.ran = [], itertools.count(), []
+        self._link_fight = zkb.link_fight
 
     def zkb_get(self, path: str) -> list[dict]:
         if self.on_request:
@@ -84,7 +86,13 @@ class Evening:
 
     def _enqueue(self, task, args=None, kwargs=None, countdown=None, eta=None, retries=0, **_options):
         due = eta or self.now + timedelta(seconds=countdown or 0)
-        heapq.heappush(self.queue, (due, next(self.order), task, tuple(args), retries))
+        heapq.heappush(self.queue, (due, next(self.order), task, tuple(args or ()), retries))
+
+    def link_fight(self, fight: Fight) -> int:
+        when, name, _ = self.ran[-1]
+        if name == "link_old_fights":  # it picks a fight itself: record which
+            self.ran[-1] = (when, name, (fight.pk,))
+        return self._link_fight(fight)
 
     @contextmanager
     def active(self):
@@ -94,6 +102,7 @@ class Evening:
         with ExitStack() as stack:
             stack.enter_context(FakeEsi().patched())
             stack.enter_context(mock.patch.object(zkb, "zkb_get", self.zkb_get))
+            stack.enter_context(mock.patch.object(zkb, "link_fight", self.link_fight))
             stack.enter_context(mock.patch.object(app_settings, "FIGHTLOG_ZKB_ENABLED", True))
             stack.enter_context(mock.patch("django.utils.timezone.now", lambda: self.now))
             stack.enter_context(mock.patch("celery.app.task.Task.apply_async", enqueue))
@@ -138,7 +147,8 @@ class Evening:
         self.case.fail(f"The queue never empties: {self.ran[-6:]}")
 
     def checks(self, fight: Fight) -> list[str]:
-        return [f"{when:%d %H:%M}" for when, name, args in self.ran if name == "link_zkill" and args[0] == fight.pk]
+        names = ("link_zkill", "link_old_fights")
+        return [f"{when:%d %H:%M}" for when, name, args in self.ran if name in names and args[:1] == (fight.pk,)]
 
 
 class KillsTestCase(TestCase):
@@ -346,7 +356,7 @@ class RecheckTest(KillsTestCase):
     def test_a_log_whose_rebuild_is_still_due_is_not_covered(self):
         """The check then goes by pilots from before the log came in."""
         self.killmails.append(killmail(2, "20:19:40", 12, 6))
-        with Evening(self, at("22:30", day=28), self.killmails).active() as evening:
+        with Evening(self, at("22:30"), self.killmails).active() as evening:
             self.upload(evening, 1)
             evening.run_next()  # parses the log
             evening.run_next()  # builds the fight
@@ -357,7 +367,7 @@ class RecheckTest(KillsTestCase):
             fight = Fight.objects.get()
             self.assertFalse(fight.is_built)
             self.assertEqual(self.kills(fight), {1})
-            evening.run()
+            evening.run(until=at("22:45"))
         self.assertEqual(self.kills(fight), {1, 2})
         self.assertEqual(len(evening.checks(fight)), 2)
 
@@ -432,25 +442,27 @@ class RecheckTest(KillsTestCase):
         self.assertEqual(len(evening.checks(fight)), 2)
 
     def test_when_the_next_check_starts(self):
-        """Soon, except for uploads that come one by one after a fight, which share a check. And the checks that an
-        upgrade causes wait behind other tasks: a worker holds those with a countdown itself, and while it has many it
-        takes nothing else."""
+        """Soon, except for uploads that come one by one after a fight, which share a check. Fights that ended over a
+        day ago take turns, behind all other tasks. An upgrade leaves many of those to check."""
         with Evening(self, at("22:30", day=28), self.killmails).active() as evening:
             self.upload(evening, 1)
             evening.run()
             fight = Fight.objects.get()
-            for now, checked_at, options in (
-                (at("22:30", day=28), None, {"countdown": 5, "priority": 6}),
-                (at("22:30", day=28), at("22:25", day=28), {"countdown": 300, "priority": 6}),
-                (at("22:30", day=28), at("21:30", day=28), {"priority": 8}),
-                (at("22:30"), at("21:30"), {"countdown": 5, "priority": 6}),
+            one_fight = {"args": [fight.pk, 0], "priority": 6}
+            for now, checked_at, task, options in (
+                (at("22:30", day=28), None, tasks.link_old_fights, {"priority": 8}),
+                (at("22:30", day=28), at("22:25", day=28), tasks.link_zkill, {**one_fight, "countdown": 300}),
+                (at("22:30", day=28), at("21:30", day=28), tasks.link_old_fights, {"priority": 8}),
+                (at("22:30"), None, tasks.link_zkill, {**one_fight, "countdown": 5}),
+                (at("22:30"), at("21:30"), tasks.link_zkill, {**one_fight, "countdown": 5}),
             ):
                 evening.now = now
                 Fight.objects.update(zkb_coverage="", zkb_checked_at=checked_at)
                 bump_versions([fight.pk])
-                with mock.patch.object(tasks.link_zkill, "apply_async") as queue:
+                with mock.patch.object(task, "apply_async") as queue:
                     tasks.rebuild_fight.run(fight.pk)
-                queue.assert_called_once_with(args=[fight.pk, 0], **options)
+                queue.assert_called_once_with(**options)
+                self.assertFalse(evening.queue)
 
     def test_restoring_a_fight_checks_it_again(self):
         with Evening(self, at("22:30", day=28), self.killmails).active() as evening:
@@ -485,6 +497,167 @@ class RecheckTest(KillsTestCase):
             engagement.save()
             self.assertNotEqual(zkb.coverage(fight), before)
             self.assertFalse(zkb.is_covered(fight))
+
+
+class OldFightsTest(KillsTestCase):
+    """Fights that ended over a day ago take turns at zKillboard, so that their checks never take all worker threads."""
+
+    def upload(self, evening: Evening, *minutes: str) -> list[Fight]:
+        """One log with a fight at each of ``minutes``, which are given in order."""
+        stretches = [(f"{minute}:", ENEMY) for minute in minutes]
+        evening.upload("20261025_195145_90000001.txt", combat_log("Pilot 001", *stretches))
+        evening.run()
+        fights = list(Fight.objects.order_by("start_at"))
+        self.assertEqual(len(fights), len(minutes))
+        return fights
+
+    def upgrade(self, evening: Evening) -> None:
+        """What fightlog_reparse leaves in the queue: 0.2.0 didn't record which logs a check went by."""
+        evening.now += timedelta(hours=1)
+        evening.ran.clear()
+        Fight.objects.update(zkb_coverage="")
+        fight_ids = list(Fight.objects.order_by("pk").values_list("pk", flat=True))
+        bump_versions(fight_ids)
+        for fight_id in fight_ids:
+            tasks.rebuild_fight.apply_async(args=[fight_id])
+
+    def order(self, evening: Evening) -> list[int]:
+        return [args[0] for _, name, args in evening.ran if name == "link_old_fights" and args]
+
+    def test_after_an_upgrade_only_one_check_is_queued_at_a_time(self):
+        with Evening(self, at("22:30", day=28), []).active() as evening:
+            fights = self.upload(evening, "20:00", "20:20", "20:40", "21:00")
+            self.upgrade(evening)
+            while evening.queue:
+                evening.run_next()
+                checks = [task.name for _, _, task, _, _ in evening.queue if "rebuild" not in task.name]
+                self.assertLessEqual(len(checks), 1)
+        self.assertEqual(self.order(evening), [fight.pk for fight in reversed(fights)])  # the latest first
+        self.assertNotIn("link_zkill", [name for _, name, _ in evening.ran])
+        self.assertTrue(all(zkb.is_covered(fight) for fight in fights))
+
+    def test_a_run_checks_one_fight_and_lets_other_tasks_go_first(self):
+        with Evening(self, at("22:30", day=28), []).active() as evening:
+            self.upload(evening, "20:00", "20:20")
+            Fight.objects.update(zkb_coverage="")
+            evening.now += timedelta(hours=1)
+            for left in (1, 0):
+                with mock.patch.object(tasks.link_old_fights, "apply_async") as queue:
+                    tasks.link_old_fights.run()
+                queue.assert_called_once_with(countdown=None, priority=8)
+                self.assertEqual(Fight.objects.filter(zkb_coverage="").count(), left)
+            with mock.patch.object(tasks.link_old_fights, "apply_async") as queue:
+                tasks.link_old_fights.run()
+            queue.assert_not_called()
+
+    def test_a_new_upload_does_not_wait_for_all_the_others(self):
+        with Evening(self, at("22:30", day=28), []).active() as evening:
+            new, *others = self.upload(evening, "20:00", "20:20", "20:40")
+            self.upgrade(evening)
+            Fight.objects.filter(pk=new.pk).update(zkb_checked_at=None)
+            evening.run()
+        self.assertEqual(self.order(evening), [new.pk, *(fight.pk for fight in reversed(others))])
+
+    def test_a_fight_whose_check_fails_holds_up_no_other(self):
+        for error, minutes in ((requests.ConnectionError("down"), 5), (KeyError("odd killmail"), 0)):
+            with self.subTest(error=error), Evening(self, at("22:30", day=28), []).active() as evening:
+                Fight.objects.all().delete()
+                CombatLog.objects.all().delete()
+                first, second, bad = self.upload(evening, "20:00", "20:20", "20:40")
+                check = zkb.link_fight
+
+                def fail_one(fight, check=check, bad=bad, error=error):
+                    changed = check(fight)
+                    if fight.pk == bad.pk:
+                        Fight.objects.filter(pk=fight.pk).update(zkb_coverage="", zkb_checked_at=at("20:00", day=27))
+                        raise error
+                    return changed
+
+                self.upgrade(evening)
+                started = evening.now
+                with mock.patch.object(zkb, "link_fight", fail_one):
+                    evening.run()
+                    self.assertEqual(self.order(evening), [bad.pk, second.pk, first.pk] + [bad.pk] * 4)
+                    self.assertEqual(evening.now - started, timedelta(minutes=5 * minutes))
+                # The daily task has another go.
+                evening.ran.clear()
+                tasks.purge_expired_logs.run()
+                evening.run()
+                self.assertEqual(self.order(evening), [])
+                cache.delete(f"fightlog-zkb-failures-{bad.pk}")  # it lasts a day
+                tasks.purge_expired_logs.run()
+                evening.run()
+                self.assertEqual(self.order(evening), [bad.pk])
+                self.assertTrue(zkb.is_covered(bad))
+
+    def test_the_next_run_waits_when_zkillboard_is_not_available(self):
+        with Evening(self, at("22:30", day=28), []).active() as evening:
+            (fight,) = self.upload(evening, "20:00")
+            Fight.objects.update(zkb_coverage="")
+            evening.now += timedelta(hours=1)
+            for error, countdown in (
+                (zkb.ZkbRateLimited(evening.now.timestamp() + 20), 21),
+                (LockBusy("zkb"), 60),
+            ):
+                with (
+                    mock.patch.object(zkb, "link_fight", side_effect=error),
+                    mock.patch.object(tasks.link_old_fights, "apply_async") as queue,
+                ):
+                    tasks.link_old_fights.run()
+                queue.assert_called_once_with(countdown=countdown, priority=8)
+            self.assertEqual(zkb.next_old_fight(evening.now, evening.now), fight)  # no failure of this fight
+
+    def test_restoring_many_fights_queues_one_check_at_a_time(self):
+        with Evening(self, at("22:30", day=28), []).active() as evening:
+            fights = self.upload(evening, "20:00", "20:20", "20:40")
+            evening.now += timedelta(hours=1)
+            evening.ran.clear()
+            ids = [fight.pk for fight in fights]
+            for action in ("delete", "restore"):
+                self.client.post(reverse("fightlog:bulk"), {"action": action, "fights": ids})
+            self.assertFalse(Fight.objects.exclude(deleted_at=None).exists())
+            self.assertEqual([task.name for _, _, task, _, _ in evening.queue], ["fightlog.tasks.link_old_fights"])
+            evening.run()
+        self.assertEqual(self.order(evening), ids[::-1])
+
+    def test_a_run_stays_in_the_queue_until_it_has_asked_for_the_next(self):
+        """Otherwise all checks end with a worker that is stopped in the middle of one."""
+        self.assertTrue(tasks.link_old_fights.acks_late)
+
+    def test_two_runs_never_check_at_the_same_time(self):
+        with Evening(self, at("22:30", day=28), []).active() as evening:
+            self.upload(evening, "20:00")
+            Fight.objects.update(zkb_coverage="")
+            evening.now += timedelta(hours=1)
+            with cache_lock("zkb-old-fights"), mock.patch.object(zkb, "link_fight") as check:
+                for _ in range(3):  # however many ask, one is left waiting
+                    tasks.link_old_fights.run()
+                check.assert_not_called()
+            self.assertEqual([due - evening.now for due, *_ in evening.queue], [timedelta(seconds=10)])
+
+    def test_which_fights_are_left_out(self):
+        with Evening(self, at("22:30", day=28), []).active() as evening:
+            (fight,) = self.upload(evening, "20:00")
+            now = evening.now + timedelta(hours=1)
+            day_ago, just_now = now - timedelta(days=1), now - timedelta(minutes=10)
+            self.assertIsNone(zkb.next_old_fight(day_ago, just_now))  # checked
+            Fight.objects.update(zkb_coverage="")
+            self.assertEqual(zkb.next_old_fight(day_ago, just_now), fight)
+            for left_out in (
+                {"deleted_at": now},
+                {"end_at": now - timedelta(hours=23)},
+                {"data_version": fight.data_version + 1},  # its rebuild asks again
+                {"zkb_checked_at": now - timedelta(minutes=5)},
+            ):
+                with self.subTest(left_out=left_out):
+                    before = {name: getattr(fight, name) for name in left_out}
+                    Fight.objects.update(**left_out)
+                    self.assertIsNone(zkb.next_old_fight(day_ago, just_now))
+                    Fight.objects.update(**before)
+            with mock.patch.object(app_settings, "FIGHTLOG_ZKB_ENABLED", False):
+                evening.now = now
+                tasks.link_old_fights.run()
+            self.assertFalse(evening.queue)
 
 
 class KillOwnerTest(KillsTestCase):

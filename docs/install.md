@@ -169,6 +169,8 @@ All optional. Set them in `local.py`.
 
 ## Upgrading
 
+**Bare metal:**
+
 ```bash
 pip install -U ffew-fightlog
 python manage.py migrate
@@ -176,7 +178,17 @@ python manage.py collectstatic --noinput
 supervisorctl restart myauth:
 ```
 
-(Docker: bump the version in `conf/requirements.txt`, rebuild, then `auth migrate` and `auth collectstatic`.)
+**Docker:** set the new version in `conf/requirements.txt`, then:
+
+```bash
+docker compose --env-file=.env build
+docker compose --env-file=.env stop allianceauth_gunicorn allianceauth_beat allianceauth_worker allianceauth_worker_services
+docker compose --env-file=.env run --rm --entrypoint python allianceauth_gunicorn manage.py migrate
+docker compose --env-file=.env run --rm --entrypoint python allianceauth_gunicorn manage.py collectstatic --noinput
+docker compose --env-file=.env up -d
+```
+
+Keep this order. The new version can't read the database before `migrate` has run: started too early, its pages show an error and the logs members upload fail. Auth is offline from `stop` to `up`, usually for less than a minute.
 
 When the [CHANGELOG](../CHANGELOG.md) says the parser changed, re-read the stored logs with the new parser. The work runs in Celery:
 
