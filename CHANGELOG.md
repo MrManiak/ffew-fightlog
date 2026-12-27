@@ -25,6 +25,9 @@ Numbers of existing fights can change with the re-parse, because most of the fix
 - **Editing fights**
   - After a split, both halves counted and listed the pilots who were only in the other half, and a search for such a pilot found both.
   - A title or system set while the fight was being rebuilt or checked on zKillboard was replaced by the automatic one.
+  - When two people edited the same fight at the same moment, one of them could get a server error, and the edit was lost. This happened on MariaDB and MySQL when assigning a ship to a pilot, moving a log to another fight, deleting a log or merging fights.
+  - When two people split a fight at the same time and place, both got a new fight with the same events in it.
+  - A title or notes that somebody saved while the fight was being merged could be replaced by the old ones.
 - **Reading logs**
   - Shots that missed a pilot whom the shooter never hit were not counted, so the hit % was too high. They count now if any log of the fight shows who that pilot is.
   - A miss no longer counts as a sighting of the ship the pilot was last seen in. Pilots were shown in a pod or a new ship before they were in it.

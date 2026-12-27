@@ -5,7 +5,7 @@ from datetime import timedelta
 import requests
 from celery import shared_task
 
-from django.db import InterfaceError, OperationalError, close_old_connections
+from django.db import InterfaceError, OperationalError
 from django.db.models import F
 from django.utils import timezone
 
@@ -14,7 +14,7 @@ from allianceauth.services.hooks import get_extension_logger
 from allianceauth.services.tasks import QueueOnce
 
 from fightlog import app_settings
-from fightlog.locks import LockBusy, cache_lock, retry_conflicts
+from fightlog.locks import LockBusy, cache_lock, drop_broken_connection, retry_conflicts
 from fightlog.models import CombatLog, DiscordPost, Fight
 from fightlog.parser import PARSER_VERSION
 
@@ -53,7 +53,7 @@ def process_log(self, log_id: int) -> None:
             # The log stays "parsing", and celery-once keeps further runs for it out until the last one ends.
             raise self.retry(countdown=RETRY_DELAYS[retries], exc=ex)
         logger.exception("Processing log %s failed", log_id)
-        close_old_connections()  # the error may have been the loss of this one
+        drop_broken_connection()
         log = ingest.mark_failed(log_id)
         if log:
             _notify_uploaders(log, "Fight log processing failed", f"{log.listener_name}: {log.status_message}")

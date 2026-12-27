@@ -1,4 +1,4 @@
-"""Cross-process locks on the Django cache, and what to do when the database's own locks clash.
+"""Cross-process locks on the Django cache, and what to do when the database's own locks clash or it goes away.
 
 cache_lock uses django-redis' native lock when available, and an add()-based lock otherwise
 (the local-memory cache in tests).
@@ -10,7 +10,7 @@ import uuid
 from contextlib import contextmanager
 
 from django.core.cache import cache
-from django.db import OperationalError
+from django.db import OperationalError, close_old_connections, connection
 
 from allianceauth.services.hooks import get_extension_logger
 
@@ -70,3 +70,13 @@ def retry_conflicts(func, *args, attempts: int = 5):
             logger.info("%s lost its database transaction to another one, trying again: %s", name, ex)
             time.sleep(random.uniform(0.1, 0.5) * attempt)
     return func(*args)
+
+
+def drop_broken_connection() -> None:
+    """After an error that may have been the loss of the database connection: have the next query open a new one.
+
+    Inside a transaction this does nothing, because closing the connection there ends the transaction even when
+    nothing is wrong with it. Only tests call this inside one, their own.
+    """
+    if not connection.in_atomic_block:
+        close_old_connections()
