@@ -1,5 +1,6 @@
 """Celery tasks and management commands."""
 
+from contextlib import ExitStack, contextmanager
 from datetime import timedelta
 from io import StringIO
 from unittest import mock
@@ -7,18 +8,30 @@ from unittest import mock
 import requests
 from celery.exceptions import Retry
 
-from django.core.management import call_command
-from django.db import OperationalError
+from django.core.cache import cache
+from django.core.management import CommandError, call_command
+from django.db import InterfaceError, OperationalError
 from django.test import TestCase
 from django.utils import timezone
 
 from fightlog import tasks
 from fightlog.locks import LockBusy, cache_lock, retry_conflicts
 from fightlog.models import CombatLog, DiscordPost, DiscordWebhook, Fight
-from fightlog.services import ingest, zkb
+from fightlog.services import deletion, ingest, zkb
+from fightlog.services.fights import bump_versions
 from fightlog.services.rebuild import FightRebuilder
 
-from .utils import FIVE_LOGS, SAMPLE_LOG, fixture_bytes, fixture_filename, fleet_owner, ingest_fixture, offline
+from .test_kills import Evening, at
+from .utils import (
+    ALL_PERMS,
+    FIVE_LOGS,
+    SAMPLE_LOG,
+    fixture_bytes,
+    fixture_filename,
+    fleet_owner,
+    ingest_fixture,
+    offline,
+)
 
 
 class TaskTest(TestCase):
@@ -230,6 +243,203 @@ class DeadlockTest(TestCase):
                 self.assertEqual(func.mock_calls, [mock.call(1, 2)] * calls)
 
 
+GONE_AWAY = OperationalError(2006, "Server has gone away")
+
+
+@contextmanager
+def failing(target, name: str, error: Exception, times: int = 1000):
+    """Have a function fail its first calls. Yields a list that gets an entry with each call."""
+    original, calls = getattr(target, name), []
+
+    def wrapper(*args, **kwargs):
+        calls.append(args)
+        if len(calls) <= times:
+            raise error
+        return original(*args, **kwargs)
+
+    with mock.patch.object(target, name, wrapper):
+        yield calls
+
+
+class PassingErrorTest(TestCase):
+    """Work that fails because the database is away, or another task holds a lock for long, is tried again later."""
+
+    @classmethod
+    def setUpTestData(cls):
+        cls.user = fleet_owner(permissions=ALL_PERMS)
+
+    def setUp(self):
+        cache.clear()
+        self.client.force_login(self.user)
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        self.evening = stack.enter_context(Evening(self, at("22:30"), []).active())
+        self.notify = stack.enter_context(mock.patch("fightlog.tasks.notify"))
+        stack.enter_context(mock.patch.object(tasks.app_settings, "FIGHTLOG_ZKB_ENABLED", False))
+
+    def upload(self, name: str = SAMPLE_LOG) -> CombatLog:
+        self.evening.upload(name, fixture_bytes(name))
+        return CombatLog.objects.latest("pk")
+
+    def runs(self, name: str) -> list[int]:
+        """When each run of a task began, in seconds since the start."""
+        return [int((when - at("22:30")).total_seconds()) for when, task, _ in self.evening.ran if task == name]
+
+    def test_a_log_is_tried_again_later(self):
+        for error in (GONE_AWAY, InterfaceError(0, ""), LockBusy("clustering")):
+            with self.subTest(error=error):
+                CombatLog.objects.all().delete()
+                Fight.objects.all().delete()
+                self.evening.now = at("22:30")
+                self.evening.ran.clear()
+                log = self.upload()
+                with failing(ingest, "_store_parsed", error, times=2):
+                    self.evening.run_next()
+                    log.refresh_from_db()
+                    self.assertEqual((log.status, log.status_message), (CombatLog.Status.PARSING, ""))
+                    self.evening.run()
+                log.refresh_from_db()
+                self.assertEqual(log.status, CombatLog.Status.PARSED)
+                self.assertEqual(self.runs("process_log"), [0, 30, 150])
+                self.assertTrue(Fight.objects.get().is_built)
+        self.notify.assert_not_called()
+
+    def test_a_log_fails_after_the_last_try(self):
+        log = self.upload()
+        with failing(ingest, "_store_parsed", GONE_AWAY), self.assertLogs("extensions.fightlog", "ERROR") as logs:
+            self.evening.run()
+        log.refresh_from_db()
+        self.assertEqual(self.runs("process_log"), [0, 30, 150, 450])
+        self.assertEqual((log.status, log.status_message), (CombatLog.Status.FAILED, ingest.FAILED_MESSAGE))
+        self.notify.assert_called_once()
+        self.assertIn(ingest.FAILED_MESSAGE, self.notify.call_args.args[2])
+        for shown in (log.status_message, *self.notify.call_args.args[1:]):
+            self.assertNotIn("gone away", shown)
+        self.assertIn("gone away", "".join(logs.output))
+
+    def test_other_errors_are_not_tried_again(self):
+        log = self.upload()
+        with failing(ingest, "_store_parsed", KeyError("bug")), self.assertLogs("extensions.fightlog", "ERROR"):
+            self.evening.run()
+        log.refresh_from_db()
+        self.assertEqual((log.status, self.runs("process_log")), (CombatLog.Status.FAILED, [0]))
+
+    def test_a_log_that_waits_for_its_next_try_is_not_queued_twice(self):
+        log = self.upload()
+        with failing(ingest, "_store_parsed", GONE_AWAY, times=2):
+            for retry in (1, 2):
+                self.evening.run_next()
+                tasks.process_log.apply_async(args=[log.pk])
+                self.assertEqual([retries for *_, retries in self.evening.queue], [retry])
+            self.evening.run()
+        self.assertEqual(len(self.runs("process_log")), 3)
+        # And it leaves the way free for the next one.
+        tasks.process_log.apply_async(args=[log.pk])
+        self.evening.run()
+        self.assertEqual(len(self.runs("process_log")), 4)
+
+    def test_a_rebuild_is_tried_again_later(self):
+        self.upload()
+        with failing(FightRebuilder, "_save_participants", GONE_AWAY, times=2):
+            self.evening.run()
+        self.assertEqual(self.runs("rebuild_fight"), [15, 45, 165])
+        self.assertTrue(Fight.objects.get().is_built)
+
+    def test_a_change_does_not_wait_for_the_next_try(self):
+        self.upload()
+        with failing(FightRebuilder, "_save_participants", GONE_AWAY):
+            self.evening.run(until=at("22:30:20"))
+        self.upload(FIVE_LOGS[1])
+        self.evening.run(until=at("22:30:40"))
+        self.assertEqual(self.runs("rebuild_fight"), [15, 35])
+        self.assertTrue(Fight.objects.get().is_built)
+        self.evening.run()
+
+    def test_a_rebuild_that_always_fails_ends(self):
+        self.upload()
+        with failing(FightRebuilder, "_save_participants", GONE_AWAY) as rebuilds:
+            with self.assertRaises(OperationalError):
+                self.evening.run()
+            self.assertEqual(len(rebuilds), 4)
+            self.assertFalse(self.evening.queue)
+            # The daily task gives it one more round.
+            tasks.purge_expired_logs.apply_async()
+            with self.assertRaises(OperationalError):
+                self.evening.run()
+            self.assertEqual(len(rebuilds), 8)
+            self.assertFalse(self.evening.queue)
+        self.assertFalse(Fight.objects.get().is_built)
+
+    def test_waiting_for_another_rebuild_does_not_count_as_a_failure(self):
+        self.upload()
+        self.evening.run_next()
+        fight = Fight.objects.get()
+        with cache_lock(f"rebuild-{fight.pk}"):
+            self.evening.run(until=at("22:32"))
+        self.assertGreater(len(self.runs("rebuild_fight")), 5)
+        with failing(FightRebuilder, "_save_participants", GONE_AWAY, times=3):
+            self.evening.run()
+        fight.refresh_from_db()
+        self.assertTrue(fight.is_built)
+
+
+class LeftBehindTest(TestCase):
+    """What the daily task finds when tasks failed for good, or were lost with their worker."""
+
+    def setUp(self):
+        self.user = fleet_owner(permissions=ALL_PERMS)
+        cache.clear()
+
+    def daily(self) -> tuple[list, list]:
+        """The options with which it queues logs and rebuilds."""
+        with (
+            mock.patch.object(tasks.process_log, "apply_async") as logs,
+            mock.patch.object(tasks.rebuild_fight, "apply_async") as rebuilds,
+            self.captureOnCommitCallbacks(execute=True),
+        ):
+            tasks.purge_expired_logs()
+        return logs.mock_calls, rebuilds.mock_calls
+
+    def test_logs(self):
+        log = ingest.accept_upload(self.user, fixture_filename(SAMPLE_LOG), fixture_bytes(SAMPLE_LOG)).log
+        long_ago, just_now = timezone.now() - timedelta(minutes=61), timezone.now() - timedelta(minutes=59)
+        for status in CombatLog.Status.values:
+            for created_at in (long_ago, just_now):
+                with self.subTest(status=status, created_at=created_at):
+                    CombatLog.objects.update(status=status, created_at=created_at)
+                    is_stuck = status in ("pending", "parsing") and created_at == long_ago
+                    self.assertEqual(self.daily()[0], [mock.call(args=[log.pk], priority=8)] * is_stuck)
+
+    def test_fights(self):
+        with offline():
+            ingest_fixture(self.user, [SAMPLE_LOG])
+        fight = Fight.objects.get()
+        self.assertEqual(self.daily()[1], [])
+        bump_versions([fight.pk])
+        once = [mock.call(args=[fight.pk], countdown=0, priority=8)]
+        self.assertEqual(self.daily()[1], once)
+        deletion.delete_fight(fight, self.user)
+        self.assertEqual(self.daily()[1], once)
+
+    def test_what_is_still_queued_is_not_queued_twice(self):
+        self.client.force_login(self.user)
+        with Evening(self, at("22:30"), []).active() as evening:
+            for name in FIVE_LOGS[:2]:
+                evening.upload(name, fixture_bytes(name))
+            evening.run_next()  # leaves one log and one rebuild in the queue
+            CombatLog.objects.update(created_at=evening.now - timedelta(hours=2))
+            queued = list(evening.queue)
+            tasks.purge_expired_logs.run()
+            new = [task.name for due, number, task, *_ in evening.queue if number not in [entry[1] for entry in queued]]
+            self.assertEqual(new, ["fightlog.tasks.link_old_fights"])
+            cache.clear()  # a restart of Redis lost everything that was queued
+            evening.queue.clear()
+            tasks.purge_expired_logs.run()
+            evening.run()
+        self.assertEqual(set(CombatLog.objects.values_list("status", flat=True)), {CombatLog.Status.PARSED})
+        self.assertTrue(all(fight.is_built for fight in Fight.objects.all()))
+
+
 class CommandTest(TestCase):
     def test_reparse_and_rebuild_commands(self):
         user = fleet_owner()
@@ -248,3 +458,72 @@ class CommandTest(TestCase):
             call_command("fightlog_rebuild", stdout=out)
         queue.assert_called()
         self.assertIn("Queued 1 rebuilds", out.getvalue())
+
+    def sync(self, command: str, *args, fails: str) -> tuple[str, str, str]:
+        """Run a command to the end although something in it fails. Returns its output, its errors and the last word."""
+        out, err = StringIO(), StringIO()
+        with offline(), self.assertRaises(CommandError) as end, self.assertLogs("extensions.fightlog", "ERROR") as logs:
+            call_command(command, *args, "--sync", stdout=out, stderr=err)
+        self.assertIn(fails, "".join(logs.output))
+        return out.getvalue(), err.getvalue(), str(end.exception)
+
+    def test_reparse_carries_on_after_an_error(self):
+        user = fleet_owner()
+        with offline():
+            logs, _ = ingest_fixture(user, FIVE_LOGS)
+        process_log = ingest.process_log
+        for bad in (logs[0], logs[2], logs[4]):
+            with self.subTest(bad=bad):
+
+                def fail_one(log, bad=bad):
+                    if log.pk == bad.pk:
+                        raise KeyError("odd line")
+                    return process_log(log)
+
+                versions = dict(Fight.objects.values_list("pk", "built_version"))
+                with mock.patch.object(ingest, "process_log", fail_one):
+                    out, err, end = self.sync("fightlog_reparse", "--all", fails="odd line")
+                self.assertIn(f"Re-parsed 4 logs, rebuilt {len(versions)} fights.", out)
+                self.assertIn(f"Log {bad.pk} failed: KeyError: 'odd line'", err)
+                self.assertIn(f"1 of 5 logs and 0 of {len(versions)} fights failed", end)
+                for fight in Fight.objects.all():
+                    self.assertTrue(fight.is_built)
+                    self.assertGreater(fight.built_version, versions[fight.pk])
+
+    def test_reparse_rebuilds_what_it_touched_when_it_is_stopped(self):
+        user = fleet_owner()
+        ingest_fixture(user, FIVE_LOGS[:2], process=False)
+        process_log = ingest.process_log
+        with (
+            offline(),
+            mock.patch.object(ingest, "process_log", side_effect=[mock.DEFAULT, KeyboardInterrupt], wraps=process_log),
+            self.assertRaises(KeyboardInterrupt),
+        ):
+            call_command("fightlog_reparse", "--sync")
+        self.assertTrue(Fight.objects.get().is_built)
+
+    def test_one_fight_that_fails_does_not_stop_the_others(self):
+        user = fleet_owner()
+        with offline():
+            ingest_fixture(user, [SAMPLE_LOG])
+        fight = Fight.objects.get()
+        bad = Fight.objects.create(title="x", start_at=fight.start_at, end_at=fight.end_at)
+        other = Fight.objects.create(title="y", start_at=fight.start_at, end_at=fight.end_at, is_curated=True)
+        rebuild = FightRebuilder.run
+
+        def fail_one(rebuilder):
+            if rebuilder.fight.pk == bad.pk:
+                raise KeyError("odd event")
+            return rebuild(rebuilder)
+
+        with mock.patch.object(FightRebuilder, "run", fail_one):
+            out, err, end = self.sync("fightlog_rebuild", fails="odd event")
+            self.assertIn("Rebuilt 2 fights.", out)
+            self.assertIn(f"Fight {bad.pk} failed: KeyError: 'odd event'", err)
+            self.assertIn("1 of 3 fights failed", end)
+            behind = [pk for pk in (fight.pk, bad.pk, other.pk) if not Fight.objects.get(pk=pk).is_built]
+            self.assertEqual(behind, [bad.pk])
+            with mock.patch("fightlog.services.clustering.assign_log_engagements", return_value={bad.pk, other.pk}):
+                out, _, end = self.sync("fightlog_reparse", "--all", fails="odd event")
+        self.assertIn("Re-parsed 1 logs, rebuilt 2 fights.", out)
+        self.assertIn("0 of 1 logs and 1 of 3 fights failed", end)

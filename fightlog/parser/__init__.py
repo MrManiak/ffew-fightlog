@@ -6,7 +6,7 @@ from .reader import parse_filename, parse_log, read_header
 
 # Bump whenever a pattern or classification rule changes; stored logs with an older
 # version are re-parsed by reparse_all.
-PARSER_VERSION = 2
+PARSER_VERSION = 3
 
 __all__ = [
     "PARSER_VERSION",

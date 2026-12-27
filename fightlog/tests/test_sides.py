@@ -10,6 +10,7 @@ from unittest import mock
 from zlib import crc32
 
 from django.apps import apps
+from django.contrib.auth.models import User
 from django.test import TestCase
 from django.urls import reverse
 
@@ -19,6 +20,7 @@ from fightlog.analysis import sides
 from fightlog.analysis.sides import KillmailEvidence, Party, guess_sides
 from fightlog.models import (
     Alliance,
+    CombatLog,
     Corporation,
     Fight,
     FightKillmail,
@@ -45,6 +47,7 @@ from .utils import (
     fleet_owner,
     ingest_fixture,
     make_character,
+    make_user,
     offline,
 )
 
@@ -125,6 +128,15 @@ class SidesTestCase(TestCase):
         (fight_id,) = ingest.process_log(result.log)
         rebuild_fight(fight_id)
         return Fight.objects.get(pk=fight_id)
+
+    def register(self, fake: FakeEsi, name: str):
+        """Make a pilot of ``fake`` a character of another user, as a member's alt with the enemy would be."""
+        pilot = fake.data["characters"][name]
+        corp = fake.data["corporations"][str(pilot["corporation_id"])]
+        alliance_id = pilot.get("alliance_id")
+        alliance = fake.data["alliances"][str(alliance_id)]["ticker"] if alliance_id else ""
+        character = make_character(pilot["id"], name, pilot["corporation_id"], corp["ticker"], alliance_id, alliance)
+        add_character_to_user(User.objects.filter(username="spy").first() or make_user("spy"), character)
 
     def edit(self, fight: Fight, action: str, **data):
         with self.captureOnCommitCallbacks(execute=False):
@@ -329,6 +341,7 @@ class IdentifyTest(TestCase):
 class AlliedCorporationTest(SidesTestCase):
     def ally(self, kind: str, name: str):
         self.client.post(reverse("fightlog:friendlies"), {"entity_type": kind, "identifier": name})
+        self.assertTrue(FriendlyEntity.objects.exists())
 
     def bumped(self, fight: Fight) -> Fight:
         rebuild.mark_stale([fight.pk])
@@ -355,8 +368,23 @@ class AlliedCorporationTest(SidesTestCase):
             before = {"Pilot 001": 0, "Mate": 0, "Foe": 1}
             self.assertEqual(where(fight), before)
             self.ally("corporation", "FFEW Inc")
-            self.assertTrue(FriendlyEntity.objects.exists())
             self.assertEqual(where(self.bumped(fight)), before)
+
+    def test_listing_our_own_corporation_lets_no_enemy_in(self):
+        """Foe is registered here. The corporation we listed is still the one he fought."""
+        with offline(), esi(Foe="OLDC", Foe_Two="OLDC").patched() as fake:
+            self.register(fake, "Foe")
+            self.ally("corporation", "FFEW Inc")
+            fight = self.upload("Pilot 001", "Foe[OLDC](Rifter)", "Foe Two[OLDC](Rifter)")
+        self.assertEqual(where(fight), {"Pilot 001": 0, "Foe": 0, "Foe Two": 1})
+
+    def test_a_registered_pilot_of_a_listed_corporation_brings_no_enemy_along(self):
+        """We listed the corporation, not the alliance it is in, and that one shot at us."""
+        with offline(), esi(Ally="NEWC", Ally_Two="NEWC", Other="MATE").patched() as fake:
+            self.register(fake, "Ally")
+            self.ally("corporation", "NEWC Inc")
+            fight = self.upload("Pilot 001", "Ally[NEWC](Rifter)", "Ally Two[NEWC](Rifter)", "Other[MATE](Rifter)")
+        self.assertEqual(where(fight), {"Pilot 001": 0, "Ally": 0, "Ally Two": 0, "Other": 1})
 
     def test_listing_a_corporation_on_the_reference_fight(self):
         with offline():
@@ -567,6 +595,137 @@ class MoveTest(SidesTestCase):
             merged = curation.merge_fights([Fight.objects.get(pk=self.pk), survivor], self.user)
         self.assertEqual(merged.pk, survivor.pk)
         self.assertEqual(orders(self.rebuild(merged), alliance_ticker="-PS-"), {0})
+
+    def shown(self) -> dict[str, tuple]:
+        """Everything the page shows about who is who."""
+        rows = Participant.objects.filter(fight=self.pk).select_related("side", "attributed_to")
+        fields = ("side", "side_source", "side_confidence", "hint", "ships", "attributed_to", "attribution_source")
+        return {p.key: tuple(str(getattr(p, field)) for field in fields) for p in rows}
+
+    def test_a_registered_enemy_changes_only_his_own_side(self):
+        rebuild.mark_stale([self.pk])
+        self.rebuild(self.fight)
+        before = self.shown()
+        enemies = pilots(self.fight, side=self.hostile)
+        # One whose neuts only elimination can name, and one of two who can have sent some others.
+        chosen = [enemies.get(ships="Bhaalgorn"), enemies.filter(ships="Cenotaph").first()]
+        self.assertIn(chosen[0].name, {row[5] for row in before.values()})
+        for enemy in chosen:
+            self.register(FakeEsi(), enemy.name)
+            rebuild.mark_stale([self.pk])
+            fight = self.rebuild(self.fight)
+            row = fight.participants.get(key=enemy.key)
+            self.assertEqual((row.side.order, row.side_confidence, row.hint, row.is_aa_member), (0, 1.0, "", True))
+            before[enemy.key] = (self.friendly.name, "auto", "1.0", *before[enemy.key][3:])
+            # What only its ship tells to be his goes with him.
+            his = {key: row for key, row in before.items() if row[5] == enemy.name}
+            before.update({key: (self.friendly.name, *row[1:]) for key, row in his.items()})
+            self.assertEqual(self.shown(), before, enemy.name)
+            self.assertEqual(fight.title, self.fight.title)
+
+    def test_a_registered_ally_brings_his_whole_alliance(self):
+        """Only smartbombs and shared kills tie Baba Yagas to us."""
+        self.register(FakeEsi(), pilots(self.fight, corporation_ticker="YAGAS").first().name)
+        for killmails in (True, False):
+            if not killmails:
+                self.fight.fight_killmails.all().delete()
+            rebuild.mark_stale([self.pk])
+            fight = self.rebuild(self.fight)
+            self.assertEqual(orders(fight, corporation_ticker="YAGAS"), {0}, killmails)
+            self.assertEqual(orders(fight, alliance_ticker="-PS-"), {1}, killmails)
+
+    def test_a_registered_enemy_can_be_moved(self):
+        enemy = pilots(self.fight, alliance_ticker="-PS-").first()
+        self.register(FakeEsi(), enemy.name)
+        rebuild.mark_stale([self.pk])
+        registered = {**self.before, enemy.name: 0}
+        fight = self.rebuild(self.fight)
+        self.assertEqual(where(fight), registered)
+        group = curation.side_groups(fight)[self.enemies]
+        self.assertEqual((len(group.pilots), group.side_names), (30, "Friendly, Hostile"))
+        self.assertEqual(where(self.move(fight, [enemy.key], self.hostile)), self.before)
+        self.assertEqual(where(self.move(fight, [enemy.key], "auto")), registered)
+        # A move of his group takes him along.
+        for side, order in ((self.hostile, 1), (0, None), (self.friendly, 0)):
+            fight = self.move(fight, [self.enemies], side)
+            self.assertEqual(orders(fight, alliance_ticker="-PS-"), {order})
+        self.assertEqual(where(self.move(fight, [self.enemies], "auto")), registered)
+
+
+class RegisteredEnemyTest(SidesTestCase):
+    """A small fight against OLDC, where one more pilot on our side makes a difference."""
+
+    FOES = {f"Zulu_{i}": "OLDC" for i in range(8)}
+
+    def test_the_fight_is_still_named_after_the_two_sides(self):
+        for foes in (["Zulu 0", "Zulu 1"], ["Zulu 0"]):
+            Fight.objects.all().delete()
+            CombatLog.objects.all().delete()
+            with offline(), esi(**self.FOES).patched() as fake:
+                self.register(fake, "Zulu 0")
+                fight = self.upload("Pilot 001", *[f"{foe}[OLDC](Rifter)" for foe in foes])
+            self.assertEqual(where(fight), {"Pilot 001": 0, "Zulu 0": 0, **dict.fromkeys(foes[1:], 1)})
+            self.assertIn("— WEFEW vs " + ("OLDA" if foes[1:] else "Unknown"), fight.title)
+
+    def test_an_excluded_log_does_not_tell_who_we_are(self):
+        """One registered pilot with a log on each side: they are only told apart once one of the logs is excluded."""
+        with mock.patch.dict(LISTENERS, {"Zulu 0": 95000001}), offline(), esi(**self.FOES).patched() as fake:
+            self.register(fake, "Zulu 0")
+            self.upload("Zulu 0", "Pilot 001[FFEW](Rifter)")
+            fight = self.upload("Pilot 001", "Zulu 0[OLDC](Rifter)", "Zulu 1[OLDC](Rifter)")
+            self.assertEqual(where(fight), {"Pilot 001": 0, "Zulu 0": 0, "Zulu 1": 0})
+            log = CombatLog.objects.get(listener_name="Zulu 0")
+            self.edit(fight, "exclude", log=log.pk)
+            fight = self.rebuild(fight)
+        self.assertEqual(where(fight), {"Pilot 001": 0, "Zulu 0": 0, "Zulu 1": 1})
+
+    def test_the_enemys_other_kills_stay_out(self):
+        """Two of them killed somebody elsewhere, a minute before our fight began."""
+        friends = {f"Friend_{i}": "FFEW" for i in range(6)}
+        fake = esi(**self.FOES, **friends)
+        ids = {name: pilot["id"] for name, pilot in fake.data["characters"].items()}
+
+        def kill(killmail_id, minutes, system, victim, *attackers):
+            when = fight.start_at + timedelta(minutes=minutes)
+            return {
+                "killmail_id": killmail_id,
+                "killmail_time": f"{when:%Y-%m-%dT%H:%M:%SZ}",
+                "solar_system_id": system,
+                "victim": {"character_id": victim, "ship_type_id": 587},
+                "attackers": [{"character_id": ids[name], "damage_done": 1} for name in attackers],
+                "zkb": {"hash": "x"},
+            }
+
+        def get(path):
+            entity, entity_id = path.split("/")[:2]
+            theirs = entity == "allianceID" and entity_id == "99000001" or path.startswith("corporationID/98000001")
+            found = [km for km in kills if theirs or km["killmail_id"] == 1]
+            return found if "/page/1" in path else []
+
+        labels = [f"{name.replace('_', ' ')}[{ticker}](Rifter)" for name, ticker in {**friends, **self.FOES}.items()]
+        linked = []
+        for registered in (False, True):
+            Fight.objects.all().delete()
+            CombatLog.objects.all().delete()
+            with offline(), fake.patched():
+                if registered:
+                    self.register(fake, "Zulu 0")
+                fight = self.upload("Pilot 001", *labels)
+            self.assertEqual(where(fight)["Zulu 0"], 0 if registered else 1)
+            kills = [kill(1, 5, 31000001, ids["Zulu 1"], "Pilot 001", "Friend 1")]
+            kills += [kill(i, -1, 31000002, 7000 + i, "Zulu 2", "Zulu 3") for i in (2, 3)]
+            with fake.patched(), mock.patch("fightlog.services.zkb.zkb_get", get):
+                zkb.link_fight(fight, now=FIGHT_DAY_AFTER)
+            linked.append((fight.system_id, list(fight.fight_killmails.values_list("killmail_id", "role"))))
+        self.assertEqual(linked, [(31000001, [(1, "core")])] * 2)
+
+    def test_a_listed_corporation_is_asked_about_and_its_alliance_is_not(self):
+        FriendlyEntity.objects.create(entity_type="corporation", entity_id=98000002, ticker="NEWC", name="NEWC Inc")
+        with offline(), esi(Ally="NEWC", Other="MATE", Other_Two="MATE").patched():
+            fight = self.upload("Pilot 001", "Ally[NEWC](Rifter)", "Other[MATE](Rifter)", "Other Two[MATE](Rifter)")
+        seeds = [seed for seed in zkb._seed_entities(fight) if seed[0] != "character"]
+        ours = [("alliance", WEFEW_ALLIANCE), ("corporation", FFEW_CORP), ("corporation", 98000002)]
+        self.assertCountEqual(seeds, ours)
 
 
 class LaterUploadTest(SidesTestCase):
@@ -829,6 +988,7 @@ class PinTest(TestCase):
 
     def test_the_names_a_group_goes_by(self):
         party = Party("p:x", 1, "ONE", 10, "TEN")
+        self.assertEqual((party.group, party.home), ("a:10", "a:10"))
         self.assertEqual(party.names, ["a:10", "at:TEN", "c:1", "ct:ONE"])
         self.assertEqual(Party("p:x").names, ["i:p:x"])
         moves = {"g:ct:ONE": 1, "g:a:10": 2}
@@ -836,3 +996,115 @@ class PinTest(TestCase):
         self.assertEqual(sides.move_for(party, {**moves, "p:x": 3}), "p:x")
         ally = sides.make_party("p:x", 1, "ONE", 10, "TEN", {"c:1"})
         self.assertEqual((ally.group, sides.move_for(ally, {"g:a:10": 2})), ("c:1", None))
+        self.assertEqual((ally.names, ally.home), (["c:1", "ct:ONE"], "a:10"))
+
+
+class OwnedGroupsTest(TestCase):
+    """Which groups come to our side with their registered pilots, in the side guess itself."""
+
+    def guess(self, groups: dict[str, str], shots=(), reps=(), kills=(), allies=(), moves=None) -> dict[str, list]:
+        """Group → side of each of its pilots. ``groups`` has a character per pilot: L is registered and uploaded a
+        log, + is registered, - is not. ``shots`` and ``reps``: (group, group) → events between their last pilots.
+        ``kills``: (victim's group, attackers' groups)."""
+        parties = {}
+        for name, members in groups.items():
+            for i, who in enumerate(members):
+                parties[f"p:{name}{i}"] = Party(
+                    f"p:{name}{i}", corp_ticker=name, aa_owned=who != "-", has_log=who == "L"
+                )
+
+        def last(name):
+            return f"p:{name}{len(groups[name]) - 1}"
+
+        shots, reps = (Counter({(last(a), last(b)): n for (a, b), n in dict(e).items()}) for e in (shots, reps))
+        killmails = [
+            KillmailEvidence(last(victim), [(last(name), 1 / len(attackers), False) for name in attackers])
+            for victim, attackers in kills
+        ]
+        allies, moves = {f"ct:{name}" for name in allies}, moves or {}
+        results = []
+        for keys in (list(parties), list(reversed(parties))):
+            some = {key: parties[key] for key in keys}
+            self.result = guess_sides(some, shots, reps, Counter(), [], killmails, allies, pinned=moves)
+            results.append(
+                {name: [self.result.side_of(f"p:{name}{i}") for i in range(len(groups[name]))] for name in groups}
+            )
+        self.assertEqual(*results)
+        return results[0]
+
+    def test_one_registered_enemy_is_friendly_alone(self):
+        sides_of = self.guess({"US": "L+-", "FOE": "-+-", "PAL": "-"}, {("US", "FOE"): 20}, {("PAL", "FOE"): 5})
+        self.assertEqual(sides_of, {"US": [0, 0, 0], "FOE": [1, 0, 1], "PAL": [1]})
+        self.assertEqual(self.result.apart, {"p:FOE1": "ct:FOE"})
+        self.assertEqual(self.result.confidence[self.result.group_of["p:FOE1"]], 1.0)
+        self.assertEqual(self.result.confidence["ct:FOE"], 1.0)
+        self.assertEqual(self.result.hints, {})
+
+    def test_groups_that_fought_beside_us_come_along(self):
+        groups = {"US": "L+-", "PAL": "+--", "FOE": "-"}
+        together = {"US": [0, 0, 0], "PAL": [0, 0, 0], "FOE": [1]}
+        kills = [("FOE", ("US", "PAL"))] * 2
+        for case in (
+            {},  # nothing between the two
+            {"shots": {("US", "PAL"): 2}},  # stray hits
+            {"shots": {("US", "PAL"): 30}, "reps": {("PAL", "US"): 15}},
+            {"shots": {("US", "PAL"): 25}, "kills": kills},  # a duel, but they killed the enemy together
+        ):
+            case["shots"] = {("US", "FOE"): 20, **case.get("shots", {})}
+            self.assertEqual(self.guess(groups, **case), together, case)
+        for case in (
+            {"shots": {("US", "PAL"): 3}},
+            {"shots": {("US", "PAL"): 31}, "reps": {("PAL", "US"): 15}},
+            {"shots": {("US", "PAL"): 31}, "kills": kills},
+        ):
+            case["shots"][("US", "FOE")] = 20
+            pal = self.guess(groups, **case)["PAL"]
+            self.assertEqual((pal[0], 0 in pal[1:]), (0, False), case)
+
+    def test_who_we_are(self):
+        """The most registered pilots, then the most of them with a log. No name or order decides."""
+        for us, foe in (("AAA", "ZZZ"), ("ZZZ", "AAA")):
+            shots = {(us, foe): 20}
+            for ours, theirs in (("++-", "+--"), ("++-", "L--"), ("L+", "++--"), ("LL-", "L+-")):
+                sides_of = self.guess({us: ours, foe: theirs}, shots)
+                self.assertEqual(set(sides_of[us]), {0}, (us, ours, theirs))
+                expected = [1 if who == "-" else 0 for who in theirs]
+                self.assertEqual(sides_of[foe], expected, (us, ours, theirs))
+            # Nothing tells who we are: nobody is thrown out.
+            for ours, theirs in (("L-", "L---"), ("++", "++-")):
+                sides_of = self.guess({us: ours, foe: theirs}, shots)
+                self.assertEqual(set(sides_of[us] + sides_of[foe]), {0}, (us, ours, theirs))
+
+    def test_the_group_closest_to_us_goes_first(self):
+        """The enemy never touched us, only our friends, and has more registered pilots than they do."""
+        groups = {"US": "LL+-", "FOE": "++-", "PAL": "+-"}
+        sides_of = self.guess(groups, {("PAL", "FOE"): 30, ("US", "PAL"): 1}, {("PAL", "US"): 5})
+        self.assertEqual(sides_of, {"US": [0] * 4, "FOE": [0, 0, 1], "PAL": [0, 0]})
+
+    def test_allies_are_friendly_and_no_measure(self):
+        """We once shot an ally a lot. That throws out neither them nor us, nor somebody else who shot them."""
+        shots = {("US", "ALLY"): 50, ("THIRD", "ALLY"): 50, ("US", "FOE"): 20}
+        for ally in ("--", "+-"):
+            groups = {"US": "L+-", "ALLY": ally, "THIRD": "+-", "FOE": "-"}
+            sides_of = self.guess(groups, shots, allies=["ALLY"])
+            self.assertEqual(sides_of, {"US": [0, 0, 0], "ALLY": [0, 0], "THIRD": [0, 0], "FOE": [1]})
+        # We can be listed ourselves.
+        self.assertEqual(self.guess({"US": "L+-", "FOE": "+-"}, {("US", "FOE"): 9}, allies=["US"])["FOE"], [0, 1])
+
+    def test_a_curator_decides(self):
+        groups, shots = {"US": "L+-", "FOE": "+-"}, {("US", "FOE"): 20}
+        for side in (0, 1, 2, None):
+            sides_of = self.guess(groups, shots, moves={"g:ct:FOE": side})
+            self.assertEqual(sides_of, {"US": [0, 0, 0], "FOE": [side, side]})
+            self.assertEqual(self.result.apart, {})
+        # A group moved to our side is no measure either.
+        groups["THIRD"] = "+-"
+        sides_of = self.guess(groups, {**shots, ("THIRD", "FOE"): 20}, moves={"g:ct:FOE": 0})
+        self.assertEqual(sides_of["THIRD"], [0, 0])
+
+    def test_a_wrong_guess_who_we_are_is_corrected_by_one_move(self):
+        groups, shots = {"US": "L-", "FOE": "++-"}, {("US", "FOE"): 20}
+        self.assertEqual(self.guess(groups, shots), {"US": [0, 1], "FOE": [0, 0, 0]})
+        self.assertEqual(self.guess(groups, shots, moves={"g:ct:FOE": 1}), {"US": [0, 0], "FOE": [1, 1, 1]})
+        self.assertEqual(self.guess(groups, shots, moves={"g:ct:FOE": None}), {"US": [0, 0], "FOE": [None] * 3})
+        self.assertEqual(self.guess(groups, shots, moves={"g:ct:US": 0})["US"], [0, 0])

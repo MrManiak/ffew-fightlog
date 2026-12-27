@@ -10,8 +10,10 @@ import requests_mock
 
 from django.core.cache import cache
 from django.test import TestCase, override_settings
+from django.utils import timezone
 
 from fightlog import app_settings
+from fightlog.analysis.sides import guess_sides
 from fightlog.models import (
     Alliance,
     CombatLog,
@@ -31,7 +33,7 @@ from fightlog.models import (
 )
 from fightlog.services import curation, discord, ingest, resolve, zkb
 from fightlog.services.fights import can_edit, is_kept_when_empty
-from fightlog.services.rebuild import fleet_periods, rebuild_fight, system_from_logs
+from fightlog.services.rebuild import fleet_periods, mark_stale, rebuild_fight, system_from_logs
 
 from .test_parser import DMG_IN, DMG_OUT, log_text
 from .utils import (
@@ -130,11 +132,81 @@ class IngestTest(TestCase):
         log.refresh_from_db()
         self.assertEqual(log.status, CombatLog.Status.REJECTED)
         log = ingest.accept_upload(self.user, "20261025_195103_90000001.txt", session(pvp_log(), 3)).log
-        with mock.patch.object(app_settings, "FIGHTLOG_MAX_BLOB_BYTES", 10):
+        with (
+            mock.patch.object(app_settings, "FIGHTLOG_MAX_BLOB_BYTES", 10),
+            self.assertLogs("extensions.fightlog", "ERROR") as logs,
+        ):
             ingest.process_log(log)
+        self.assertIn("limit 10", logs.output[0])
         log.refresh_from_db()
-        self.assertEqual(log.status, CombatLog.Status.FAILED)
+        self.assertEqual((log.status, log.status_message), (CombatLog.Status.FAILED, ingest.TOO_BIG_MESSAGE))
         self.assertEqual(ingest.fight_ids_for_log(log), [])
+
+
+class UploadAgainTest(TestCase):
+    """Uploading a stored log once more gets it going again when its processing failed or never finished."""
+
+    NAME = "20261025_195145_90000001.txt"
+
+    def setUp(self):
+        self.user = fleet_owner()
+        self.data = fixture_bytes(SAMPLE_LOG)
+        self.log = ingest.accept_upload(self.user, self.NAME, self.data).log
+
+    def upload(self, user=None, data: bytes | None = None):
+        """The result, and with which options the log was queued again."""
+        with mock.patch("fightlog.tasks.process_log.apply_async") as queue:
+            with self.captureOnCommitCallbacks(execute=True):
+                result = ingest.accept_upload(user or self.user, self.NAME, data or self.data)
+        self.log.refresh_from_db()
+        return result, queue.mock_calls
+
+    def set(self, status: str, minutes_ago: int = 0) -> None:
+        created_at = timezone.now() - timedelta(minutes=minutes_ago)
+        CombatLog.objects.update(status=status, status_message=f"was {status}", created_at=created_at)
+
+    def test_a_failed_log(self):
+        for data, message in ((self.data, "You already uploaded this log."), (self.data[:-50], "A longer copy of")):
+            with self.subTest(message=message):
+                self.set(CombatLog.Status.FAILED)
+                result, queued = self.upload(data=data)
+                self.assertEqual((result.status, result.log, result.ok), ("requeued", self.log, True))
+                self.assertTrue(result.message.startswith(message))
+                self.assertIn("failed, so it is back in the queue", result.message)
+                self.assertEqual(queued, [mock.call(args=[self.log.pk], priority=4)])
+                self.assertEqual((self.log.status, self.log.status_message), (CombatLog.Status.PENDING, ""))
+                self.assertEqual(self.log.raw_bytes(), self.data)
+                self.assertEqual(self.upload(data=data)[1], [])  # once is enough
+
+    def test_a_failed_log_of_somebody_else(self):
+        self.set(CombatLog.Status.FAILED)
+        fc = make_user("fc", permissions=["fightlog.basic_access", "fightlog.upload_any_log"])
+        result, queued = self.upload(fc)
+        self.assertEqual((result.status, len(queued)), ("requeued", 1))
+        self.assertTrue(result.message.startswith("Already uploaded; credited to you too."))
+        self.assertEqual(self.log.uploads.count(), 2)
+
+    def test_a_log_that_got_stuck(self):
+        for status in (CombatLog.Status.PENDING, CombatLog.Status.PARSING):
+            for data, usual in ((self.data, "duplicate"), (self.data[:-50], "unchanged")):
+                with self.subTest(status=status, usual=usual):
+                    self.set(status, minutes_ago=59)
+                    result, queued = self.upload(data=data)
+                    self.assertEqual((result.status, queued), (usual, []))
+                    self.set(status, minutes_ago=61)
+                    result, queued = self.upload(data=data)
+                    self.assertEqual((result.status, len(queued)), ("requeued", 1))
+                    self.assertIn("never finished, so it is back in the queue", result.message)
+
+    def test_a_log_that_needs_nothing(self):
+        for status in (CombatLog.Status.PARSED, CombatLog.Status.NO_PVP, CombatLog.Status.REJECTED):
+            for data, usual in ((self.data, "duplicate"), (self.data[:-50], "unchanged")):
+                with self.subTest(status=status, usual=usual):
+                    self.set(status, minutes_ago=600)
+                    result, queued = self.upload(data=data)
+                    self.assertEqual((result.status, queued), (usual, []))
+                    self.assertNotIn("queue", result.message)
+                    self.assertEqual((self.log.status, self.log.status_message), (status, f"was {status}"))
 
 
 class ClusteringTest(TestCase):
@@ -268,14 +340,41 @@ class CurationTest(TestCase):
         loki.refresh_from_db()
         self.assertEqual((loki.attributed_to.name, loki.attribution_source), ("Pilot 006", "manual"))
 
+    def test_a_title_and_system_set_during_a_rebuild_stay(self):
+        def edit_meanwhile(*args, **kwargs):
+            fight = Fight.objects.get()
+            curation.rename(fight, "Hole fight", self.user)
+            curation.set_system(fight, "Jita", self.user)
+            return guess_sides(*args, **kwargs)
+
+        mark_stale([self.fight.pk])
+        with mock.patch("fightlog.services.rebuild.guess_sides", side_effect=edit_meanwhile):
+            self.rebuild()
+        self.assertTrue(self.fight.is_built)
+        self.assertEqual((self.fight.title, self.fight.system.name), ("Hole fight", "Jita"))
+        mark_stale([self.fight.pk])
+        self.rebuild()
+        self.assertEqual((self.fight.title, self.fight.system.name), ("Hole fight", "Jita"))
+
+    def test_a_system_set_during_a_kill_check_stays(self):
+        def edit_meanwhile(system_id, *args):
+            curation.set_system(Fight.objects.get(), "Jita", self.user)
+            return []
+
+        with offline(zkb=True), mock.patch.object(zkb, "fetch_system_kills", side_effect=edit_meanwhile) as asked:
+            zkb.link_fight(self.fight)
+        asked.assert_called_once()
+        self.fight.refresh_from_db()
+        self.assertEqual((self.fight.system.name, self.fight.system_source), ("Jita", "manual"))
+        self.assertTrue(self.fight.fight_killmails.exists())
+
     def test_exclude_and_include(self):
         log = CombatLog.objects.get()
-        self.assertEqual(curation.set_excluded(log, True, "wrong fight", self.user), [self.fight.pk])
-        log.refresh_from_db()
-        self.assertEqual((log.excluded, log.excluded_reason), (True, "wrong fight"))
-        curation.set_excluded(log, False, "", self.user)
-        log.refresh_from_db()
-        self.assertFalse(log.excluded)
+        curation.set_excluded(self.fight, log, True, "wrong fight", self.user)
+        exclusion = self.fight.log_exclusions.get()
+        self.assertEqual((exclusion.log, exclusion.reason, exclusion.user), (log, "wrong fight", self.user))
+        curation.set_excluded(self.fight, log, False, "", self.user)
+        self.assertFalse(self.fight.log_exclusions.exists())
         self.assertEqual(FightChange.objects.filter(action__in=["exclude", "include"]).count(), 2)
 
     def test_split_and_merge_back(self):
@@ -362,6 +461,34 @@ class ZkbTest(TestCase):
             cache.delete(zkb.RETRY_AT_KEY)
             m.get("https://zkillboard.com/api/y/", json={"error": "not a list"})
             self.assertEqual(zkb.zkb_get("y"), [])
+
+    def test_retry_after(self):
+        now = datetime(2026, 10, 25, 20, 19, tzinfo=dt_timezone.utc).timestamp()
+        for header, seconds in (
+            ("3", 3),
+            ("0", 1),
+            ("-5", 1),
+            ("Sun, 25 Oct 2026 20:20:30 GMT", 90),
+            ("Sunday, 25-Oct-26 20:20:30 GMT", 90),  # an old format that still counts
+            ("Sun, 25 Oct 2026 20:00:00 GMT", 1),  # over already
+            ("Mon, 26 Oct 2026 20:19:00 GMT", 1800),  # too long: Redis would deliver the retry twice
+            ("86400", 1800),
+            ("9" * 5000, 10),
+            ("soon", 10),
+            ("1.5", 10),
+            ("", 10),
+            (None, 10),
+        ):
+            with self.subTest(header=header and header[:40]), requests_mock.Mocker() as m:
+                cache.clear()
+                headers = {} if header is None else {"Retry-After": header}
+                m.get("https://zkillboard.com/api/x/", status_code=429, headers=headers)
+                with mock.patch("fightlog.services.zkb.time.time", return_value=now):
+                    with self.assertRaises(zkb.ZkbRateLimited) as limited:
+                        zkb.zkb_get("x")
+                    with self.assertRaises(zkb.ZkbRateLimited):
+                        zkb.zkb_get("y")  # the others wait too
+                self.assertEqual(limited.exception.retry_at - now, seconds)
 
     def test_fetch_paths(self):
         start = datetime(2026, 10, 25, 20, 19, tzinfo=dt_timezone.utc)

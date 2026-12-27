@@ -39,37 +39,35 @@ class _Pool:
             self.times[sig] = [times[i] for i in order]
             self.rows[sig] = [self.rows[sig][i] for i in order]
 
-    def take(self, sig, t: int, tolerance: int, accept=None) -> int | None:
-        times = self.times.get(sig)
-        if not times:
-            return None
-        i = bisect_left(times, t - tolerance)
+    def take(self, sigs, t: int, tolerance: int, accept) -> int | None:
+        """The row closest to t under any of these signatures. Of equally close ones, the first signature's."""
         best, best_gap = None, None
-        while i < len(times) and times[i] <= t + tolerance:
-            row = self.rows[sig][i]
-            if row not in self.used and (accept is None or accept(row)):
-                gap = abs(times[i] - t)
-                if best_gap is None or gap < best_gap:
+        for sig in sigs:
+            times = self.times.get(sig, ())
+            i = bisect_left(times, t - tolerance)
+            while i < len(times) and times[i] <= t + tolerance:
+                row, gap = self.rows[sig][i], abs(times[i] - t)
+                if (best is None or gap < best_gap) and row not in self.used and accept(row):
                     best, best_gap = row, gap
-            i += 1
+                i += 1
         if best is not None:
             self.used.add(best)
         return best
 
 
 class _Tackle:
-    """One tackle attempt, with the rows that show it: at most one per log.
+    """One tackle attempt, with the rows that show it: at most one per listener.
 
     An end is (key, ship); either is None while no copy tells.
     """
 
-    __slots__ = ("t", "src", "tgt", "rows", "logs", "onlookers")
+    __slots__ = ("t", "src", "tgt", "rows", "listeners", "onlookers")
 
     def __init__(self, t: int):
         self.t = t
         self.src = self.tgt = (None, None)
         self.rows: list[int] = []
-        self.logs: set[int] = set()
+        self.listeners: set[str] = set()
         self.onlookers: set[str] = set()  # listeners who saw it happen to others, so they are neither end
 
     def fits(self, src: tuple, tgt: tuple, onlooker: str | None, friends: set[frozenset]) -> bool:
@@ -149,14 +147,16 @@ def _friends(store, listener_keys: dict[int, str]) -> set[frozenset]:
 def _match_direct(
     store, listener_keys: dict[int, str], hulls: HullTimeline, tolerance: int, friends
 ) -> list[list[int]]:
-    """Damage, reps, cap and ewar other than tackle between two logged listeners, as pairs of rows."""
+    """Damage, reps, cap and ewar other than tackle between two logged listeners, as pairs of rows.
+
+    A listener has a log for each time they logged in. Candidates go by listener, whichever of these logs they are in.
+    """
     actors = store.actors
     t_col, kind_col = store.column("t"), store.column("kind")
     src_col, tgt_col = store.column("src"), store.column("tgt")
     amount_col, module_col = store.column("amount"), store.column("module")
     flags_col, log_col = store.column("flags"), store.column("log_id")
-    listener_of = dict(listener_keys)
-    key_to_log = {key: log_id for log_id, key in listener_keys.items()}
+    listeners = dict.fromkeys(sorted(listener_keys.values()))  # by name, so that the upload order changes nothing
 
     def ship_of(actor: dict) -> str | None:
         return actor.get("ship") if actor.get("kind") == ActorKind.SHIP_ONLY else None
@@ -164,25 +164,22 @@ def _match_direct(
     pairs = []
     outgoing = _Pool()
     for i in range(len(store)):
-        log_id = log_col[i]
         if kind_col[i] in TACKLE or flags_col[i] & Flag.OBSERVED:
             continue
-        if actors[src_col[i]]["key"] == listener_of.get(log_id):
-            outgoing.add((log_id, kind_col[i], amount_col[i], module_col[i]), t_col[i], i)
+        a_key = listener_keys.get(log_col[i])
+        if actors[src_col[i]]["key"] == a_key:
+            outgoing.add((a_key, kind_col[i], amount_col[i], module_col[i]), t_col[i], i)
     outgoing.finish()
     for i in range(len(store)):
-        b_log = log_col[i]
-        b_key = listener_of.get(b_log)
+        b_key = listener_keys.get(log_col[i])
         if kind_col[i] in TACKLE or flags_col[i] & Flag.OBSERVED or actors[tgt_col[i]]["key"] != b_key:
             continue
         src = actors[src_col[i]]
         src_ship = ship_of(src)
-        if src["key"] in key_to_log and key_to_log[src["key"]] != b_log:
-            candidates = [key_to_log[src["key"]]]
+        if src["key"] in listeners:
+            senders = [src["key"]]
         elif src_ship:
-            candidates = [
-                a for a, a_key in listener_of.items() if a != b_log and hulls.compatible(a_key, src_ship, t_col[i])
-            ]
+            senders = [key for key in listeners if hulls.compatible(key, src_ship, t_col[i])]
         else:
             continue
 
@@ -197,15 +194,13 @@ def _match_direct(
                 return True
             # "Your neut hit Muninn" and "Muninn's neut hit you" from two friends whose hulls nobody named
             # are two events, see _is_sure.
-            a_key = listener_of[log_col[row]]
+            a_key = listener_keys[log_col[row]]
             return {a_key, b_key} not in friends and any(hulls.at(key, t) for key in (a_key, b_key))
 
-        for a_log in candidates:
-            sig = (a_log, kind_col[i], amount_col[i], module_col[i])
-            match = outgoing.take(sig, t_col[i], tolerance, target_ok)
-            if match is not None:
-                pairs.append([i, match])
-                break
+        sigs = [(a_key, kind_col[i], amount_col[i], module_col[i]) for a_key in senders if a_key != b_key]
+        match = outgoing.take(sigs, t_col[i], tolerance, target_ok)
+        if match is not None:
+            pairs.append([i, match])
     return pairs
 
 
@@ -236,19 +231,19 @@ def _match_tackle(
             src, tgt = end(actors[src_col[i]], t_col[i]), end(actors[tgt_col[i]], t_col[i])
             listener = listener_keys.get(log_col[i], "")
             onlooker = listener if flags_col[i] & Flag.OBSERVED and listener not in (src[0], tgt[0]) else None
-            # Logs go by listener, not by ID, so that the upload order changes nothing.
-            batch = ((src[0] is None) + (tgt[0] is None), bool(onlooker), listener, log_col[i])
+            # By listener, not by log, so that neither the upload order nor a relog changes anything.
+            batch = ((src[0] is None) + (tgt[0] is None), bool(onlooker), listener)
             batches[batch].append((i, src, tgt, onlooker))
 
     events: list[_Tackle] = []
     events_at: dict[tuple[int, int], list[int]] = defaultdict(list)
-    for (_, _, _, log_id), rows in sorted(batches.items(), key=lambda item: item[0]):
+    for (_, _, listener), rows in sorted(batches.items(), key=lambda item: item[0]):
         options = []
         for i, src, tgt, onlooker in rows:
             near = []
             for shift in range(-tolerance, tolerance + 1):
                 for number in events_at.get((kind_col[i], t_col[i] + shift), ()):
-                    if log_id not in events[number].logs and events[number].fits(src, tgt, onlooker, friends):
+                    if listener not in events[number].listeners and events[number].fits(src, tgt, onlooker, friends):
                         near.append((abs(shift), number))
             options.append(sorted(near))
         for (i, src, tgt, onlooker), number in zip(rows, _pair_up(options)):
@@ -261,7 +256,7 @@ def _match_tackle(
             event.src = (event.src[0] or src[0], event.src[1] or src[1])
             event.tgt = (event.tgt[0] or tgt[0], event.tgt[1] or tgt[1])
             event.rows.append(i)
-            event.logs.add(log_id)
+            event.listeners.add(listener)
             if onlooker:
                 event.onlookers.add(onlooker)
     return [event.rows for event in events if len(event.rows) > 1]
@@ -283,7 +278,7 @@ def _is_sure(a: tuple, b: tuple) -> bool:
 
 
 def _pair_up(options: list[list[tuple[int, int]]]) -> list[int | None]:
-    """Pick an event for each row of one log, from its (gap in seconds, event) options.
+    """Pick an event for each row of one listener, from its (gap in seconds, event) options.
 
     The closest pairs go first. A row left without an event may push others to their next
     choice, so that scrams a second apart, in logs a second apart, all find a partner.

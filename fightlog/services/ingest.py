@@ -14,7 +14,7 @@ from django.utils import timezone
 from allianceauth.services.hooks import get_extension_logger
 
 from fightlog import app_settings
-from fightlog.analysis.engagements import build_store, engagements_for_log, pilot_keys
+from fightlog.analysis.engagements import build_store, engagements_for_log, pilot_keys, pvp_rows, trim
 from fightlog.analysis.store import BlobTooLarge, EventStore
 from fightlog.catalog import load_catalog
 from fightlog.locks import cache_lock
@@ -24,8 +24,17 @@ from fightlog.parser.reader import decode
 
 logger = get_extension_logger(__name__)
 
+# After this long a log that is still waiting or being parsed has probably lost its task. celery-once
+# keeps a second task for a log out of the queue for as long.
+STUCK_AFTER = timedelta(hours=1)
+FAILED_MESSAGE = (
+    "Something went wrong on the server. Upload the log again to give it another try. "
+    "If it keeps failing, tell an admin."
+)
+TOO_BIG_MESSAGE = "A fight in this log is too big to store. An admin can raise the limit."
+
 # The only log columns processing writes. Parsing takes a while, so saving every column would undo
-# an exclusion, a purge's trimming or a longer copy that came in meanwhile.
+# a purge's trimming or a longer copy that came in meanwhile.
 PROCESSED_FIELDS = [
     "listener_name",
     "first_event_at",
@@ -44,7 +53,7 @@ PROCESSED_FIELDS = [
 
 @dataclass
 class UploadResult:
-    status: str  # accepted, duplicate, replaced, unchanged, rejected
+    status: str  # accepted, duplicate, replaced, unchanged, requeued, rejected
     message: str
     log: CombatLog | None = None
 
@@ -92,7 +101,7 @@ def accept_upload(user, filename: str, data: bytes) -> UploadResult:
             log=existing, user=user, defaults={"original_filename": filename[:255]}
         )
         message = "Already uploaded; credited to you too." if created else "You already uploaded this log."
-        return UploadResult("duplicate", message, existing)
+        return _requeued(existing, message) or UploadResult("duplicate", message, existing)
     session_dt = _dt(session)
     same = (
         CombatLog.objects.filter(listener_character_id=character_id, session_started_at=session_dt).first()
@@ -117,7 +126,8 @@ def accept_upload(user, filename: str, data: bytes) -> UploadResult:
             return UploadResult("replaced", "Replaced the shorter copy of this session.", same)
         if stored.startswith(data):
             CombatLogUpload.objects.get_or_create(log=same, user=user, defaults={"original_filename": filename[:255]})
-            return UploadResult("unchanged", "A longer copy of this session is already stored.", same)
+            message = "A longer copy of this session is already stored."
+            return _requeued(same, message) or UploadResult("unchanged", message, same)
         return UploadResult("rejected", "A different log for the same session is already stored.")
     with transaction.atomic():
         log = CombatLog.objects.create(
@@ -137,6 +147,38 @@ def _enqueue_processing(log: CombatLog) -> None:
     from fightlog import tasks
 
     transaction.on_commit(lambda: tasks.process_log.apply_async(args=[log.pk], priority=4))
+
+
+def stuck_logs():
+    """The logs that have been waiting or being parsed for so long that their task is probably lost.
+
+    A log can also be here because it is parsed again long after its upload, as nothing records when
+    that began. Queueing it then does no harm: its task is in the queue or running, so there won't be a second.
+    """
+    unfinished = [CombatLog.Status.PENDING, CombatLog.Status.PARSING]
+    return CombatLog.objects.filter(status__in=unfinished, created_at__lt=timezone.now() - STUCK_AFTER)
+
+
+def _requeued(log: CombatLog, message: str) -> UploadResult | None:
+    """Queue a stored log again that was uploaded once more, if it failed or got stuck. None when it needs nothing."""
+    failed = CombatLog.objects.filter(pk=log.pk, status=CombatLog.Status.FAILED)
+    with transaction.atomic():
+        if failed.update(status=CombatLog.Status.PENDING, status_message=""):
+            reason = "Processing it had failed, so it is back in the queue."
+        elif stuck_logs().filter(pk=log.pk).exists():
+            reason = "Processing it never finished, so it is back in the queue."
+        else:
+            return None
+        _enqueue_processing(log)
+    return UploadResult("requeued", f"{message} {reason}", log)
+
+
+def mark_failed(log_id: int) -> CombatLog | None:
+    """Give up on processing a log. Returns it, or None when it is gone by now."""
+    state = {"status": CombatLog.Status.FAILED, "status_message": FAILED_MESSAGE}
+    if not CombatLog.objects.filter(pk=log_id).update(**state):
+        return None
+    return CombatLog.objects.defer("raw_gz").filter(pk=log_id).first()
 
 
 def detach_log(log: CombatLog) -> set[int]:
@@ -188,9 +230,10 @@ def _cut(store: EventStore, starts: list[datetime], log: CombatLog, parsed: Pars
     if len(starts) == 1:
         return [store]
     events = {event.line_no: event for event in parsed.events}
-    times, lines = store.column("t"), store.column("line_no")
+    times = store.column("t")
     edges = [0, *(bisect_left(times, int(start.timestamp())) for start in starts[1:]), len(times)]
-    return [build_store([events[n] for n in lines[lo:hi]], log.pk, parsed.listener) for lo, hi in pairwise(edges)]
+    pieces = [trim(store.slice(lo, hi)).column("line_no") for lo, hi in pairwise(edges)]
+    return [build_store([events[n] for n in lines], log.pk, parsed.listener) for lines in pieces]
 
 
 def _store_parsed(log: CombatLog, parsed: ParsedLog, seen_until: datetime | None = None) -> set[int]:
@@ -234,15 +277,16 @@ def _store_parsed(log: CombatLog, parsed: ParsedLog, seen_until: datetime | None
                     log=log,
                     start_at=_dt(store.column("t")[0]),
                     end_at=_dt(store.column("t")[-1]),
-                    event_count=len(store),
+                    event_count=len(pvp_rows(store)),
                     actor_keys=pilot_keys(store),
                     store=store.encode(app_settings.FIGHTLOG_MAX_BLOB_BYTES),
                 )
                 homes[engagement.pk] = home
     except BlobTooLarge as ex:
+        logger.error("Log %s needs a larger FIGHTLOG_MAX_BLOB_BYTES: %s", log.pk, ex)
         log.engagements.all().delete()
         log.status = CombatLog.Status.FAILED
-        log.status_message = str(ex)[:255]
+        log.status_message = TOO_BIG_MESSAGE
         log.save(update_fields=PROCESSED_FIELDS)
         return affected
     log.status = CombatLog.Status.PARSED

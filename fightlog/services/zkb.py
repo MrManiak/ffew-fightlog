@@ -16,13 +16,23 @@ from django.db import transaction
 from django.db.models import F, Q
 from django.utils import timezone
 from django.utils.dateparse import parse_datetime
+from django.utils.http import parse_http_date_safe
 
 from allianceauth.services.hooks import get_extension_logger
 
 from fightlog import __url__, __version__, app_settings
 from fightlog.catalog import load_catalog
 from fightlog.locks import cache_lock
-from fightlog.models import Engagement, Fight, FightChange, FightKillmail, FightRedirect, Killmail, Participant
+from fightlog.models import (
+    Engagement,
+    Fight,
+    FightChange,
+    FightKillmail,
+    FightRedirect,
+    FriendlyEntity,
+    Killmail,
+    Participant,
+)
 
 from . import resolve
 from .fights import bump_versions, queue_rebuilds
@@ -38,6 +48,9 @@ LAST_REQUEST_KEY = "fightlog-zkb-last-request"
 RETRY_AT_KEY = "fightlog-zkb-retry-at"
 CHECKING = "checking"  # the coverage while a check runs
 MAX_FAILURES = 5  # after this many failed checks an old fight is left alone for a day
+RETRY_AFTER = 10  # seconds to wait after a 429 that doesn't say how long
+# Redis delivers a task that waits for over an hour a second time, so ask again well before that.
+MAX_RETRY_AFTER = 1800
 PAGE_SIZE = 200
 MAX_PAGES = 5
 CORE_BEFORE = timedelta(minutes=2)
@@ -48,6 +61,16 @@ class ZkbRateLimited(RuntimeError):
     def __init__(self, retry_at: float):
         super().__init__(f"zKillboard rate limit until {retry_at}")
         self.retry_at = retry_at
+
+
+def _retry_after(header: str | None) -> int:
+    """How many seconds a Retry-After header asks to wait. It holds either a number of them or an HTTP date."""
+    try:
+        seconds = int(header or "")
+    except ValueError:
+        date = parse_http_date_safe(header or "")
+        seconds = RETRY_AFTER if date is None else math.ceil(date - time.time())
+    return min(max(seconds, 1), MAX_RETRY_AFTER)
 
 
 def zkb_get(path: str) -> list[dict]:
@@ -67,7 +90,7 @@ def zkb_get(path: str) -> list[dict]:
         )
         cache.set(LAST_REQUEST_KEY, time.time(), 3600)
     if response.status_code == 429:
-        seconds = int(response.headers.get("Retry-After", "10") or 10)
+        seconds = _retry_after(response.headers.get("Retry-After"))
         retry_at = time.time() + seconds
         cache.set(RETRY_AT_KEY, retry_at, seconds + 5)
         raise ZkbRateLimited(retry_at)
@@ -190,18 +213,28 @@ def select_kills(kms: list[dict], participant_ids: set[int], start: datetime, en
 
 
 def _seed_entities(fight: Fight) -> list[tuple[str, int]]:
-    seeds: list[tuple[str, int]] = []
-    friendly = fight.participants.filter(side__order=0, kind=Participant.Kind.PILOT)
-    for alliance_id, _count in Counter(
-        friendly.exclude(alliance_id__isnull=True).values_list("alliance_id", flat=True)
-    ).most_common(2):
-        seeds.append(("alliance", alliance_id))
-    for corp_id, _count in Counter(
-        friendly.exclude(corporation_id__isnull=True).values_list("corporation_id", flat=True)
-    ).most_common(2):
-        seeds.append(("corporation", corp_id))
-    pilots = fight.participants.filter(kind=Participant.Kind.PILOT).exclude(character_id__isnull=True)
-    for character_id in pilots.order_by("-has_log", "name").values_list("character_id", flat=True):
+    """Our largest alliances and corporations, then single pilots.
+
+    An alliance with as many pilots elsewhere is not ours, even if one of its pilots is registered here or was moved
+    to our side. Its kills in other places would outnumber those of the fight and decide the system.
+    """
+    pilots = fight.participants.filter(kind=Participant.Kind.PILOT)
+    rows = list(pilots.values_list("alliance_id", "corporation_id", "side__order"))
+    balance = Counter()
+    for *ids, order in rows:
+        balance.update(dict.fromkeys(ids, 1 if order == 0 else -1))
+    listed = set(FriendlyEntity.objects.values_list("entity_id", flat=True))  # a corporation can be, on its own
+    alliances, corps = Counter(), Counter()
+    for alliance_id, corp_id, order in rows:
+        with_us = alliance_id is None or balance[alliance_id] > 0
+        if order == 0 and alliance_id and with_us:
+            alliances[alliance_id] += 1
+        if order == 0 and corp_id and balance[corp_id] > 0 and (with_us or corp_id in listed):
+            corps[corp_id] += 1
+    seeds = [("alliance", alliance_id) for alliance_id, _ in alliances.most_common(2)]
+    seeds += [("corporation", corp_id) for corp_id, _ in corps.most_common(2)]
+    known = pilots.exclude(character_id__isnull=True)
+    for character_id in known.order_by("-has_log", "name").values_list("character_id", flat=True):
         seeds.append(("character", character_id))
     unique = list(dict.fromkeys(seeds))
     return unique[: app_settings.FIGHTLOG_ZKB_MAX_ENTITY_QUERIES]
@@ -472,6 +505,8 @@ def link_fight(fight: Fight, now: datetime | None = None) -> int:
                 core[kid] = km
     changed, let_go = 0, []
     with transaction.atomic():
+        # An edit made during the requests counts, not what the fight looked like before them.
+        current = Fight.objects.select_for_update().filter(pk=fight.pk).values("zkb_coverage", "system_source").first()
         existing = set(fight.fight_killmails.values_list("killmail_id", flat=True))
         for role, group in (("core", core), ("related", related)):
             for kid, km in group.items():
@@ -490,10 +525,9 @@ def link_fight(fight: Fight, now: datetime | None = None) -> int:
         fight.zkb_window_end = max(windows) if windows else None
         fight.zkb_checked_at = now
         # Blank by now if another fight gave a kill back meanwhile: this check still went by the old state.
-        is_current = Fight.objects.select_for_update().filter(pk=fight.pk, zkb_coverage=CHECKING).exists()
-        fight.zkb_coverage = covered if is_current else ""
+        fight.zkb_coverage = covered if current and current["zkb_coverage"] == CHECKING else ""
         fields = list(LINKED_FIELDS)
-        if system_id and fight.system_source != Fight.SystemSource.MANUAL:
+        if system_id and current and current["system_source"] != Fight.SystemSource.MANUAL:
             system = resolve.solar_system(system_id)
             if system:
                 fight.system, fight.system_source = system, Fight.SystemSource.ZKB

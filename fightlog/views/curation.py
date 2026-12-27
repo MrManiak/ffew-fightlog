@@ -86,8 +86,10 @@ def edit(request, fight_id: int, action: str):
         if not curation.attribute(fight, post.get("actor", ""), post.get("pilot", ""), user):
             messages.error(request, "That actor can't be attributed.")
     elif action in ("exclude", "include"):
-        log = get_object_or_404(CombatLog.objects.defer("raw_gz"), pk=post.get("log"), engagements__fight=fight)
-        curation.set_excluded(log, action == "exclude", post.get("reason", ""), user)
+        # Once per log, however many stretches of it are in this fight.
+        logs = CombatLog.objects.defer("raw_gz").filter(engagements__fight=fight).distinct()
+        log = get_object_or_404(logs, pk=post.get("log"))
+        curation.set_excluded(fight, log, action == "exclude", post.get("reason", ""), user)
     elif action == "split":
         at = _parse_dt(post.get("at", ""))
         if at is None or not fight.start_at < at < fight.end_at:

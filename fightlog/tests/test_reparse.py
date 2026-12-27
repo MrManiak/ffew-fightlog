@@ -11,6 +11,7 @@ from django.test import TestCase
 from django.urls import reverse
 
 from fightlog import app_settings
+from fightlog.analysis.engagements import pvp_rows
 from fightlog.analysis.store import EventStore
 from fightlog.models import (
     CombatLog,
@@ -28,6 +29,7 @@ from fightlog.services.clustering import homes_before
 from fightlog.services.rebuild import rebuild_fight
 
 from .test_deletion import combat_log
+from .test_parser import MISS_OUT
 from .utils import (
     ALL_PERMS,
     FIVE_LOGS,
@@ -256,12 +258,68 @@ class SplitAndMoveTest(ReparseTestCase):
         self.assertEqual(self.placed(log), [("20:19:00", "20:20:03", fight), ("20:20:04", "20:22:07", new)])
 
     def test_each_half_only_knows_its_own_pilots(self):
-        log, fight, new = self.split()
+        log, *halves = self.split()
+
+        def assert_shared_out():
+            for part, half, name, clock in zip(log.engagements.all(), halves, "AB", ("20:19:", "20:21:")):
+                self.assertEqual(part.actor_keys, [f"p:{name}", "p:Pilot 001"])
+                store = EventStore.decode(part.store)
+                self.assertEqual({actor["key"] for actor in store.actors}, set(part.actor_keys))
+                seen = int(at(f"{clock}00").timestamp())
+                self.assertEqual(store.meta["hulls"], [[f"p:{name}", "Rifter", seen, seen + 67]])
+                self.assertEqual(set(half.participants.values_list("name", flat=True)), {name, "Pilot 001"})
+                half.refresh_from_db()
+                self.assertEqual(sum(half.summary["pilots"].values()), 2)
+
+        with offline():
+            for half in halves:
+                rebuild_fight(half.pk)
+        assert_shared_out()
+        self.client.force_login(self.user)
+        found = self.client.get(reverse("fightlog:index"), {"who": "B"}).context["rows"]
+        self.assertEqual([row["fight"] for row in found], halves[1:])
         self.reparse()
-        first, second = log.engagements.all()
-        self.assertEqual(first.actor_keys, ["p:A", "p:Pilot 001"])
-        self.assertEqual(second.actor_keys, ["p:B", "p:Pilot 001"])
-        self.assertEqual([hull[0] for hull in EventStore.decode(second.store).meta["hulls"]], ["p:B"])
+        assert_shared_out()
+
+    def test_a_hull_goes_to_the_halves_it_was_seen_in(self):
+        """A flew the Rifter until after the cut, and a Loki only before it."""
+        loki = "A[X](Loki)"
+        log = self.upload(1, ("20:19:", ENEMY_A), ("20:20:", loki), ("20:21:", ENEMY_A), ("20:22:", ENEMY_A))
+        curation.split_fight(self.fight_of(log), at("20:21:00"), self.user)
+        hulls = [
+            [
+                (ship, *(f"{datetime.fromtimestamp(t, tz=dt_timezone.utc):%H:%M:%S}" for t in seen))
+                for _, ship, *seen in rows
+            ]
+            for rows in (EventStore.decode(part.store).meta["hulls"] for part in log.engagements.all())
+        ]
+        first = [("Loki", "20:20:00", "20:20:07"), ("Rifter", "20:19:00", "20:20:07")]
+        self.assertEqual(hulls, [first, [("Rifter", "20:21:00", "20:22:07")]])
+
+    def test_misses_on_a_name_no_log_knows_change_no_part(self):
+        """Not where it starts and ends, and not what it counts, however often it is stored again."""
+        miss = MISS_OUT.format(name="C", weapon="425mm AutoCannon II")
+        clocks = ("20:18:50", "20:19:04", "20:20:30", "20:21:00", "20:21:50", "20:22:30")
+        lines = combat_log("Pilot 001", *self.LONG).decode().splitlines(keepends=True)
+        header = [line for line in lines if not line.startswith("[ ")]
+        events = [line for line in lines if line.startswith("[ ")]
+        events += [f"[ 2026.10.25 {clock} ] (combat) {miss}\n" for clock in clocks]
+        log = self.store("".join(header + sorted(events)).encode(), "20261025_195145_90000001.txt")
+        fight = self.fight_of(log)
+        new = curation.split_fight(fight, at("20:20:20"), self.user)
+        expected = [
+            (at("20:19:00"), at("20:20:07"), fight.pk, 16, ["20:19:04"]),
+            (at("20:21:00"), at("20:22:07"), new.pk, 16, ["20:21:00", "20:21:50"]),
+        ]
+        for _ in range(3):
+            found = []
+            for part in log.engagements.order_by("start_at"):
+                pvp = set(pvp_rows(EventStore.decode(part.store)))
+                misses = [clock for i, clock in enumerate(event_times(part)) if i not in pvp]
+                found.append((part.start_at, part.end_at, part.fight_id, part.event_count, misses))
+            self.assertEqual(found, expected)
+            self.reparse()
+        self.assertFalse(Participant.objects.filter(name="C").exists())
 
     def test_a_longer_copy_adds_to_the_last_part(self):
         log, fight, new = self.split()

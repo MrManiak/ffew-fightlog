@@ -2,13 +2,22 @@
 
 import calendar
 import re
+from dataclasses import replace
 
 from fightlog.catalog import Catalog, load_catalog
 
 from .classify import BareNameClassifier
 from .context import match_context
 from .events import Actor, ActorKind, Event, Flag, Kind, ParsedLog
-from .labels import UNREADABLE_LABELS, LabelTemplate, parse_damage_label, parse_overview_label, tokenize_overview
+from .labels import (
+    UNKNOWN_TYPE,
+    UNREADABLE_LABELS,
+    LabelTemplate,
+    could_be_a_pilot,
+    parse_damage_label,
+    parse_overview_label,
+    tokenize_overview,
+)
 from .markup import clean, leading_color
 from .patterns import DAMAGE_STYLE, DRONE_STYLE, OVERVIEW_STYLE, YOU, RawEvent, match_combat, skeleton
 
@@ -96,6 +105,13 @@ def parse_log(data: bytes, catalog: Catalog | None = None) -> ParsedLog:
                 if actor.kind == ActorKind.PILOT and actor.name and actor.corp:
                     known_pilots[actor.name] = actor
     known_corps = {name: actor.corp for name, actor in known_pilots.items()}
+    # They also tell which ship types are newer than the catalog.
+    new_hulls = {
+        actor.ship
+        for actor in damage_cache.values()
+        if actor.kind == ActorKind.PILOT and could_be_a_pilot(actor.name or "") and not catalog.is_known(actor.ship)
+    }
+    label_catalog = catalog.with_ships(new_hulls)
 
     # Pass 3: learn the overview label layout from pilots we already know and from the labels themselves.
     template = LabelTemplate()
@@ -103,7 +119,7 @@ def parse_log(data: bytes, catalog: Catalog | None = None) -> ParsedLog:
     for _, _, ev in raw_events:
         for label, style in ((ev.src, ev.src_style), (ev.tgt, ev.tgt_style)):
             if style == OVERVIEW_STYLE and label != YOU and label not in token_cache:
-                tokens = tokenize_overview(label, catalog)
+                tokens = tokenize_overview(label, label_catalog)
                 token_cache[label] = tokens
                 template.learn(tokens, known_corps)
                 parsed.label_shapes[tokens.shape] += 1
@@ -120,6 +136,7 @@ def parse_log(data: bytes, catalog: Catalog | None = None) -> ParsedLog:
 
     overview_cache: dict[str, Actor] = {}
     unreadable: set[str] = set()
+    unknown_types: dict[str, str] = {}  # label → the type in it that the catalog doesn't know
 
     def resolve(label: str, style: str, owner: str | None) -> Actor:
         if label == YOU:
@@ -131,12 +148,17 @@ def parse_log(data: bytes, catalog: Catalog | None = None) -> ParsedLog:
             return classifier.classify(label) if actor.kind == ActorKind.UNKNOWN else actor
         actor = overview_cache.get(label)
         if actor is None:
-            actor = parse_overview_label(token_cache[label], catalog, template)
+            actor = parse_overview_label(token_cache[label], label_catalog, template)
             actor = classifier.demote_ship_only(actor)
             if actor.kind == ActorKind.UNKNOWN and actor.name in known_pilots:
-                actor = known_pilots[actor.name]
-            elif template.is_unreadable(token_cache[label], actor):
-                unreadable.add(label)
+                actor = replace(known_pilots[actor.name], ship=None)
+            else:
+                is_new = bool(actor.ship) and not catalog.is_known(actor.ship)
+                is_named = is_new and actor.kind != ActorKind.UNKNOWN
+                if not is_named and template.is_unreadable(token_cache[label], actor):
+                    unreadable.add(label)
+                elif is_new:
+                    unknown_types[label] = actor.ship
             overview_cache[label] = actor
         return actor
 
@@ -144,8 +166,11 @@ def parse_log(data: bytes, catalog: Catalog | None = None) -> ParsedLog:
         src = resolve(ev.src, ev.src_style, ev.owner)
         tgt = resolve(ev.tgt, ev.tgt_style, None)
         ends = ((ev.src, ev.src_style), (ev.tgt, ev.tgt_style))
-        if unreadable and any(label in unreadable and style == OVERVIEW_STYLE for label, style in ends):
+        overview = [label for label, style in ends if style == OVERVIEW_STYLE]
+        if not unreadable.isdisjoint(overview):
             parsed.warnings[UNREADABLE_LABELS] += 1
+        for name in {unknown_types[label] for label in overview if label in unknown_types}:
+            parsed.warnings[UNKNOWN_TYPE.format(name)] += 1
         flags = Flag.NONE
         module = ev.module
         if ev.aoe_hint or (module and catalog.is_aoe(module)):

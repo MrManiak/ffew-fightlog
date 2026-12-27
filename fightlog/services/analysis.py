@@ -85,13 +85,18 @@ def participants_map(fight: Fight) -> dict[str, dict]:
 
 
 def fight_logs(fight: Fight) -> list[CombatLog]:
-    return list(
+    """The fight's logs. ``exclusion`` is set on each: the LogExclusion that leaves it out of this fight, or None."""
+    logs = list(
         CombatLog.objects.filter(engagements__fight=fight).distinct().defer("raw_gz").order_by("listener_name", "pk")
     )
+    exclusions = {exclusion.log_id: exclusion for exclusion in fight.log_exclusions.all()}
+    for log in logs:
+        log.exclusion = exclusions.get(log.pk)
+    return logs
 
 
 def default_active_logs(fight: Fight) -> set[int]:
-    return {log.pk for log in fight_logs(fight) if not log.excluded}
+    return {log.pk for log in fight_logs(fight) if not log.exclusion}
 
 
 def parse_logs_param(fight: Fight, value: str | None) -> set[int]:

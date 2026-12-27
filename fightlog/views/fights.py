@@ -147,7 +147,7 @@ def fight_detail(request, fight_id: int):
         "pilotUrl": reverse("fightlog:api_pilot", args=[fight.pk]),
         "statusUrl": reverse("fightlog:api_fight_status", args=[fight.pk]),
         "defaultPerspective": f"side:{default.pk}" if default else "",
-        "logs": [{"id": log.pk, "listener": log.listener_name, "excluded": log.excluded} for log in logs],
+        "logs": [{"id": log.pk, "listener": log.listener_name, "excluded": bool(log.exclusion)} for log in logs],
         "sides": [{"id": s.pk, "name": s.name, "friendly": s.is_friendly, "order": s.order} for s in sides],
     }
     context = {

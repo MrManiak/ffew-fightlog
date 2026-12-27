@@ -3,7 +3,7 @@
 from datetime import timedelta
 from unittest import mock
 
-from django.contrib.auth.models import Permission
+from django.contrib.auth.models import Permission, User
 from django.test import TestCase
 from django.urls import reverse
 from django.utils import timezone
@@ -13,7 +13,7 @@ from fightlog.locks import LockBusy, cache_lock
 from fightlog.models import CombatLog, DiscordPost, DiscordWebhook, Engagement, Fight, FightChange
 from fightlog.services import curation, deletion, ingest, zkb
 from fightlog.services.fights import can_edit, can_view
-from fightlog.services.rebuild import FightRebuilder
+from fightlog.services.rebuild import FightRebuilder, rebuild_fight
 
 from .test_parser import DMG_OUT, HEADER
 from .test_views import ViewTestCase
@@ -303,13 +303,12 @@ class ReparseTest(DeletionTestCase):
             parsed = parse(*args)
             if running.call_count == 1:
                 self.replace(self.ALONE, ("23:50:", ENEMY_B))
-                CombatLog.objects.filter(pk=self.log.pk).update(excluded=True)
             return parsed
 
         with mock.patch.object(ingest, "parse_log", side_effect=replace_meanwhile) as running:
             ingest.process_log(CombatLog.objects.get(pk=self.log.pk))
         self.log.refresh_from_db()
-        self.assertEqual((self.log.status, self.log.excluded), (CombatLog.Status.PARSED, True))
+        self.assertEqual(self.log.status, CombatLog.Status.PARSED)
         self.assertIn(b"23:50:", self.log.raw_bytes())
         self.assertEqual([f"{e.start_at:%H:%M}" for e in self.log.engagements.all()], ["21:30", "23:50"])
 
@@ -585,6 +584,64 @@ class DeletionViewTest(ViewTestCase):
     def test_help_explains_deleted_fights(self):
         self.login(self.member)
         self.assertContains(self.client.get(reverse("fightlog:help")), "For 7 days a curator can still restore it")
+
+
+class AdminTest(DeletionTestCase):
+    """The Django admin deletes logs like the plugin's own pages do, and leaves fights to those."""
+
+    @classmethod
+    def setUpTestData(cls):
+        super().setUpTestData()
+        cls.admin = User.objects.create_superuser("root")
+        with offline():
+            for fight in Fight.objects.all():
+                rebuild_fight(fight.pk)
+
+    def setUp(self):
+        super().setUp()
+        self.client.force_login(self.admin)
+
+    def post(self, name: str, *args, **data):
+        with offline(), self.captureOnCommitCallbacks(execute=True):
+            return self.client.post(reverse(f"admin:fightlog_{name}", args=args), data)
+
+    def test_deleting_a_log_rebuilds_its_fights(self):
+        pilots = self.early.participants.filter(name="Pilot 006")
+        self.assertEqual((self.early.summary["logs"], pilots.count()), (2, 1))
+        self.assertEqual(self.post("combatlog_delete", self.single.pk, post="yes").status_code, 302)
+        self.assertFalse(CombatLog.objects.filter(pk=self.single.pk).exists())
+        self.early.refresh_from_db()
+        self.assertTrue(self.early.is_built)
+        self.assertEqual((self.early.summary["logs"], pilots.count()), (1, 0))
+        change = self.early.changes.get()
+        self.assertEqual((change.action, change.user), (FightChange.Action.DELETE_LOG, self.admin))
+        self.assertEqual(change.details["listener"], "Pilot 006")
+
+    def test_deleting_several_logs(self):
+        logs = [self.shared.pk, self.single.pk]
+        self.post("combatlog_changelist", action="delete_selected", _selected_action=logs, post="yes")
+        self.assertFalse(CombatLog.objects.exists())
+        self.assertFalse(Fight.objects.exists())  # nothing is left of them
+
+    def test_fights_are_not_deleted_here(self):
+        self.assertEqual(self.post("fight_delete", self.early.pk, post="yes").status_code, 403)
+        self.post("fight_changelist", action="delete_selected", _selected_action=[self.early.pk], post="yes")
+        self.assertTrue(Fight.objects.filter(pk=self.early.pk).exists())
+        page = self.client.get(reverse("admin:fightlog_fight_changelist"))
+        self.assertNotContains(page, "delete_selected")
+        self.assertContains(page, "Fights can&#x27;t be deleted here.")
+        page = self.client.get(reverse("admin:fightlog_fight_change", args=[self.early.pk]))
+        self.assertNotContains(page, reverse("admin:fightlog_fight_delete", args=[self.early.pk]))
+        self.assertContains(page, f'<a href="{self.early.get_absolute_url()}">its page</a>')
+
+    def test_the_state_of_a_deleted_fight_is_shown_and_not_edited(self):
+        self.delete(reason="a duel")
+        url = reverse("admin:fightlog_fight_change", args=[self.early.pk])
+        page = self.client.get(url)
+        self.assertContains(page, "a duel")
+        fields = page.context["adminform"].form.fields
+        self.assertFalse({"deleted_at", "deleted_by", "deleted_reason", "purge_after"} & set(fields))
+        self.assertIn("notes", fields)
 
 
 __all__ = ["curation"]

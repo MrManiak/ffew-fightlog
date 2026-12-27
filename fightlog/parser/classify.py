@@ -5,6 +5,7 @@ real player characters.
 """
 
 from collections import Counter
+from dataclasses import replace
 
 from fightlog.catalog import Catalog
 
@@ -28,7 +29,7 @@ class BareNameClassifier:
         if not name:
             return Actor(ActorKind.EMPTY, raw=name)
         if name in self.known_pilots:
-            return self.known_pilots[name]
+            return replace(self.known_pilots[name], ship=None)  # a bare name doesn't tell the hull
         if self.npc_votes[name]:
             return Actor(ActorKind.NPC, name=name, raw=name)
         if self.catalog.is_npc_name(name):

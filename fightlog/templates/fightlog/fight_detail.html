@@ -119,9 +119,9 @@
                     <thead><tr><th></th><th>{% translate "Listener" %}</th><th>{% translate "Uploaded by" %}</th><th>{% translate "Events" %}</th><th>{% translate "Clock" %}</th><th></th></tr></thead>
                     <tbody>
                     {% for log in logs %}
-                        <tr data-log-id="{{ log.pk }}" class="{% if log.excluded %}table-secondary{% endif %}">
-                            <td><input class="form-check-input log-toggle" type="checkbox" value="{{ log.pk }}" {% if not log.excluded %}checked{% endif %} aria-label="{% translate 'Use this log' %}"></td>
-                            <td>{{ log.listener_name }}{% if log.excluded %} <span class="badge text-bg-secondary" title="{{ log.excluded_reason }}">{% translate "excluded" %}</span>{% endif %}
+                        <tr data-log-id="{{ log.pk }}" class="{% if log.exclusion %}table-secondary{% endif %}">
+                            <td><input class="form-check-input log-toggle" type="checkbox" value="{{ log.pk }}" {% if not log.exclusion %}checked{% endif %} aria-label="{% translate 'Use this log' %}"></td>
+                            <td>{{ log.listener_name }}{% if log.exclusion %} <span class="badge text-bg-secondary" title="{{ log.exclusion.reason }}">{% translate "excluded" %}</span>{% endif %}
                                 {% if log.warnings %}<span class="badge text-bg-warning" title="{% translate 'Lines the parser did not understand' %}">{{ log.warnings|length }} {% translate "warnings" %}</span>{% endif %}
                                 {% if log.label_warning %}<div class="small text-warning-emphasis">{{ log.label_warning }} <a href="{% url 'fightlog:help' %}">{% translate "Which labels work?" %}</a></div>{% endif %}</td>
                             <td class="small">{{ log.uploader_names }}</td>
@@ -129,10 +129,10 @@
                             <td class="small {% if log.clock_offset > 2 or log.clock_offset < -2 %}text-danger fw-bold{% endif %}">{{ log.clock_offset }}s</td>
                             <td class="text-end">
                                 {% if can_edit %}
-                                <form method="post" action="{% url 'fightlog:edit' fight.pk log.excluded|yesno:'include,exclude' %}" class="d-inline">
+                                <form method="post" action="{% url 'fightlog:edit' fight.pk log.exclusion|yesno:'include,exclude' %}" class="d-inline">
                                     {% csrf_token %}<input type="hidden" name="log" value="{{ log.pk }}">
-                                    {% if not log.excluded %}<input type="hidden" name="reason" value="">{% endif %}
-                                    <button class="btn btn-link btn-sm p-0" type="submit">{% if log.excluded %}{% translate "Re-include" %}{% else %}{% translate "Exclude for everyone" %}{% endif %}</button>
+                                    {% if not log.exclusion %}<input type="hidden" name="reason" value="">{% endif %}
+                                    <button class="btn btn-link btn-sm p-0" type="submit">{% if log.exclusion %}{% translate "Re-include" %}{% else %}{% translate "Exclude for everyone" %}{% endif %}</button>
                                 </form>
                                 {% endif %}
                             </td>

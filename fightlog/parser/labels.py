@@ -23,7 +23,7 @@ that make no sense in the usual ones:
 
 import re
 from collections import Counter, defaultdict
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import lru_cache
 from itertools import product
 from typing import NamedTuple
@@ -37,6 +37,8 @@ SHIP_NAME_RE = re.compile(r"(?:(?P<dash>\s+-\s+)|(?<=[\])>])\s*)[“\"](?P<name>
 BRACKET_RE = re.compile(r"<[^<>]*>|\[[^\[\]]*\]|\([^()]*\)")
 MAX_TICKER = 5
 NOT_IN_A_NAME = re.compile(r"[^\w' .-]")
+# What pilots leave behind keeps their corp ticker. The catalog has hardly any of these types.
+LEFT_BEHIND = (" Wreck", " Container")
 
 # The types a label can belong to; everything else in the catalog never gets one.
 LABELLED_CATEGORIES = frozenset({CAT_SHIP, CAT_DRONE, CAT_FIGHTER}) | STRUCTURE_CATEGORIES
@@ -45,6 +47,8 @@ MAX_TYPE_WORDS = 8  # no such type has a longer name
 SHIP, PILOT, CORP, ALLIANCE = "ship", "pilot", "corp", "alliance"
 SHIP_PILOT, PILOT_SHIP = "ship pilot", "pilot ship"
 BARE = "b"  # stands for bare text where a bracketed piece has its opening bracket
+# Usual layouts with a ticker, by shape. With fewer brackets, a label looks like the name of an object.
+TICKER_SHAPES = frozenset({"b[[", "b[[[", "b<[b"})
 LAST_RESORT = 10  # the oddness of a layout with a ticker outside brackets
 # Enough of a log to learn its layout from, however many different labels it holds.
 MAX_SAMPLES = 200
@@ -56,6 +60,8 @@ UNREADABLE_LABELS = (
     "Some reps, cap, neuts, jams or tackle can't be tied to a pilot, because the parser can't read "
     "this log's overview ship label."
 )
+# Counts events with a type in the overview label that is newer than the catalog. Not like a line either.
+UNKNOWN_TYPE = "Not in the type catalog: {}"
 
 
 def parse_damage_label(text: str, catalog: Catalog) -> Actor:
@@ -70,6 +76,11 @@ def parse_damage_label(text: str, catalog: Catalog) -> Actor:
     return Actor(_kind_for_type(ship, name, catalog), name=name or None, ship=ship, corp=corp, raw=text)
 
 
+def could_be_a_pilot(name: str) -> bool:
+    """False for names that only structures and wrecks have: "J1234 - Some Citadel", "Wreck of: Ibis — Somebody"."""
+    return bool(name) and " - " not in name and not NOT_IN_A_NAME.search(name)
+
+
 def _kind_for_type(ship: str, name: str | None, catalog: Catalog, *, labelled: bool = True) -> str:
     categories = catalog.categories(ship)
     if CAT_SHIP in categories:
@@ -82,6 +93,8 @@ def _kind_for_type(ship: str, name: str | None, catalog: Catalog, *, labelled: b
         return ActorKind.STRUCTURE
     if CAT_ENTITY in categories and not labelled:
         return ActorKind.NPC
+    if ship.endswith(LEFT_BEHIND):
+        return ActorKind.UNKNOWN
     # Not in the catalog (a new or renamed type). A name equal to its type is a
     # drone-like object; anything else labelled is most likely a pilot in a new hull.
     if name and name == ship:
@@ -313,6 +326,7 @@ class LabelTemplate:
     typed_count: int = 0  # labels with a ship type somewhere
     bare_pilots: int = 0  # labels that are nothing but the name of a pilot we know
     ship_last: set[str] = field(default_factory=set)  # what comes before a ship type, in labels without brackets
+    typeless: set[str] = field(default_factory=set)  # what labels with brackets start with, if no type is in them
 
     def to_dict(self) -> dict:
         return {
@@ -332,6 +346,8 @@ class LabelTemplate:
             if tokens.ship is None and PILOT_SHIP in tokens.pieces[0].types:
                 self.ship_last.add(tokens.pieces[0].types[PILOT_SHIP][1])
         elif tokens.pieces:
+            if not tokens.types:
+                self.typeless.add(tokens.pieces[0].text)
             samples = self.samples.setdefault(tokens.layout_shape, [])
             if len(samples) < MAX_SAMPLES:
                 samples.append(tokens)
@@ -363,6 +379,70 @@ class LabelTemplate:
         """What a label says in this log's layout, or in the usual one if it doesn't fit that."""
         roles = self.layouts.get(tokens.layout_shape)
         return (roles and _read(tokens, roles)) or self._read_usual(tokens)
+
+    def read_new_type(self, tokens: LabelTokens) -> tuple[Reading, bool] | None:
+        """Read a label as that of a pilot in a ship the catalog doesn't know yet: (what it says, whether that is sure).
+
+        NPCs and objects can be newer than the catalog too, and a layout without the ship type can look the same. So
+        something else has to show that there is a pilot, and where: a damage line, or the labels of known ships.
+        """
+        shape = tokens.layout_shape
+        if len(shape) < 2 or tokens.is_structure:
+            return None
+        if self._joins_ship_and_pilot(shape):
+            # There is no telling where a new type ends.
+            *tickers, both = sorted((piece.text.strip() for piece in tokens.pieces), key=len)
+            is_new = not tokens.types and all(len(ticker) <= MAX_TICKER for ticker in tickers)
+            return (Reading(both), False) if is_new else None
+        roles = self.layouts.get(shape, (SHIP,) if shape[0] == BARE else ())
+        if SHIP not in roles:
+            return None
+        place = roles.index(SHIP)
+        piece = tokens.pieces[place]
+        ship = piece.text.strip()
+        pieces = (*tokens.pieces[:place], piece._replace(types={SHIP: (ship, None)}), *tokens.pieces[place + 1 :])
+        label = replace(tokens, ship=None if place else ship, first_rest=None, pieces=pieces)
+        reading = self.read(label)
+        pilot = reading.pilot or ""
+        if reading.ship != ship or len(pieces) != sum(1 for text in reading if text):
+            return None  # there is more in it than the fields of a pilot's label
+        if ship in self.known_corps or ship in self.known_tickers or NOT_IN_A_NAME.search(ship):
+            return None
+        if self._is_misread(label, reading):
+            return None
+        if pilot in self.known_corps:
+            return reading, True
+        if not could_be_a_pilot(pilot) or shape in self.undecided or (len(shape) == 2 and shape != "b["):
+            return None  # one such bracket can be part of a name: "Some Gas (Fullerite-C60)", "[AIR] Bowhead"
+        if self._shows_pilots(shape):
+            return reading, True
+        # What starts with a type we know may well be the ship type and the pilot, and a short name a ticker.
+        if tokens.types or min(len(ship), len(pilot)) <= MAX_TICKER:
+            return None
+        if self.typed_count * 2 < self.label_count and len(self.typeless) > 1:
+            return None  # a layout without the ship type
+        return reading, shape in TICKER_SHAPES
+
+    def _joins_ship_and_pilot(self, shape: str) -> bool:
+        """Whether this shape has the ship type and the pilot in one stretch of bare text."""
+        if shape in self.layouts:
+            return SHIP not in self.layouts[shape]
+        named = [(tokens, self.read(tokens).pilot) for tokens in self.samples.get(shape, ()) if tokens.ship]
+        named = [(tokens, pilot) for tokens, pilot in named if pilot]
+        return bool(named) and all(pilot == tokens.first_rest for tokens, pilot in named)
+
+    def _shows_pilots(self, shape: str) -> bool:
+        """Whether the labels of ships we know leave no doubt where this shape has the pilot."""
+        for tokens in self.samples.get(shape, ()):
+            reading = self.read(tokens)
+            pilot = reading.pilot
+            if not pilot or pilot == reading.ship or tokens.is_structure or self._is_misread(tokens, reading):
+                continue
+            if tokens.ship and pilot == tokens.first_rest:
+                continue  # behind the ship type, or part of a type like "Oracle Navy Issue"
+            if pilot in self.known_corps or (len(pilot) > MAX_TICKER and could_be_a_pilot(pilot)):
+                return True
+        return False
 
     def is_unreadable(self, tokens: LabelTokens, actor: Actor) -> bool:
         """Whether a label belongs to a player and ``actor``, made from it, doesn't say which one."""
@@ -538,12 +618,30 @@ class LabelTemplate:
                 del pool[shape]
 
 
+def _actor_in_new_type(tokens: LabelTokens, catalog: Catalog, template: LabelTemplate) -> Actor | None:
+    """Who a label names if its ship type is newer than the catalog: UNKNOWN with that type when there is any doubt."""
+    (ship, pilot, corp, alliance), is_sure = template.read_new_type(tokens) or (Reading(), False)
+    if not ship or catalog.is_known(ship):
+        return None
+    kind = _kind_for_type(ship, pilot, catalog)
+    if kind == ActorKind.UNKNOWN:
+        return None
+    if not is_sure:
+        return Actor(ActorKind.UNKNOWN, name=tokens.first_rest or tokens.raw, ship=ship, raw=tokens.raw)
+    return Actor(kind, name=pilot, ship=ship, corp=corp, alliance=alliance, raw=tokens.raw)
+
+
 def parse_overview_label(tokens: LabelTokens, catalog: Catalog, template: LabelTemplate | None = None) -> Actor:
     template = template or LabelTemplate()
     raw = tokens.raw
     if not raw or raw == "-":
         return Actor(ActorKind.EMPTY, raw=raw)
     ship, pilot, corp, alliance = template.read(tokens)
+    if ship is None or (tokens.first_rest and ship == tokens.ship):
+        # The second is for types like "Oracle Navy Issue": before the catalog has it, "Navy Issue" looks like a pilot.
+        actor = _actor_in_new_type(tokens, catalog, template)
+        if actor:
+            return actor
     if ship is None:
         # No ship type where we looked for it: an NPC, or a name we don't know.
         name = tokens.first_rest or raw
