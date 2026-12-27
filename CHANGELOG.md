@@ -4,7 +4,9 @@ All notable changes to this project are documented here. The format follows [Kee
 
 Entries say when the **parser** changed. After upgrading to such a version, run `python manage.py fightlog_reparse` (see [install.md](docs/install.md#upgrading)).
 
-## [Unreleased]
+## [0.3.0] - 2026-12-27
+
+Fights can be deleted and restored, damage to missiles has its own figure, and sides, kills and who did what are worked out more reliably. Type catalog from SDE build 3857798, which adds ships such as the Oracle Navy Issue.
 
 The parser changed (version 2). After upgrading, run `python manage.py fightlog_reparse`, which also rebuilds the fights. This version has three database migrations. On Docker, run them before you start the new version: [install.md](docs/install.md#upgrading) has the steps in the right order now.
 
@@ -133,11 +135,12 @@ Before the first release only:
 
 Every release:
 
-1. Rebuild the type catalog from the current SDE (`python tools/build_type_catalog.py`) and commit it. CI checks that it loads.
+1. Rebuild the type catalog from the current SDE (`python tools/build_type_catalog.py`) and commit it. CI checks that it loads. If types were renamed, add their old names to `LEGACY_NAMES` in `fightlog/catalog.py`, because old logs still use them.
 2. If Alliance Auth was upgraded, compare `ESI_COMPATIBILITY_DATE` in `fightlog/providers.py` with AA's own (`__esi_compatibility_date__` in `allianceauth/eveonline/__init__.py`).
 3. If the parser changed, bump `PARSER_VERSION` in `fightlog/parser/__init__.py` and say so in this file.
 4. Bump `__version__` in `fightlog/__init__.py` and date the section above. Like every change, this reaches `master` through a pull request whose `ci-passed` check is green; `master` takes no direct pushes.
 5. Tag `vX.Y.Z` on `master`. CI publishes the tag to PyPI through trusted publishing.
 
+[0.3.0]: https://github.com/MrManiak/ffew-fightlog/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/MrManiak/ffew-fightlog/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/MrManiak/ffew-fightlog/releases/tag/v0.1.0
