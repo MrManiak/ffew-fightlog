@@ -6,6 +6,7 @@ from datetime import timezone as dt_timezone
 
 from django.db import transaction
 from django.db.models import F
+from django.utils import timezone
 
 from allianceauth.authentication.models import CharacterOwnership
 from allianceauth.services.hooks import get_extension_logger
@@ -218,8 +219,13 @@ class FightRebuilder:
         self.fight = fight
         self.catalog = load_catalog()
         self.apart: dict[str, int | None] = {}  # friendly pilots whose group is not → the side they fought on
+        self.failed_lookups: list[str] = []  # what ESI didn't answer during this rebuild
 
     def run(self) -> Fight | None:
+        with resolve.noting_failures() as self.failed_lookups:
+            return self._run()
+
+    def _run(self) -> Fight | None:
         fight = self.fight
         started_version = fight.data_version
         engagements = list(fight.engagements.select_related("log").order_by("start_at", "pk"))
@@ -264,10 +270,10 @@ class FightRebuilder:
         # would bring his former alliance to our side.
         unlabelled = {info.get("name") for info in actor_info.values() if not info.get("corp")}
         resolve.resolve_names(pilot_names & unlabelled, since=_dt(start))
-        resolved = resolve.resolve_names(pilot_names | set(km_names.values()))
 
         # Killmail affiliations are historical: they win for pilots on this fight's killmails.
         km_affiliation: dict[str, tuple] = {}
+        on_core_kills: set[str] = set()
         for link in killmail_links:
             km = link.killmail
             entries = [
@@ -277,17 +283,22 @@ class FightRebuilder:
                 (a.get("character_id"), a.get("corporation_id"), a.get("alliance_id"), a.get("ship_type_id"), False)
                 for a in km.attackers
             ]
+            is_core = link.role == "core"
             for cid, corp_id, alliance_id, ship_id, _ in entries:
-                name = km_names.get(cid)
-                if name:
-                    km_affiliation[f"p:{name}"] = (cid, corp_id, alliance_id)
-                    ship = self.catalog.by_id(ship_id)
-                    if ship:
-                        t = int(km.time.timestamp())
-                        hull_obs.append((f"p:{name}", ship.name, t, t, None))
+                key = f"p:{km_names.get(cid)}"
+                if cid not in km_names or not (is_core or key in actor_info):
+                    continue  # who is on related kills only was not in this fight
+                km_affiliation[key] = (cid, corp_id, alliance_id)
+                if is_core:
+                    on_core_kills.add(key)
+                ship = self.catalog.by_id(ship_id)
+                if ship:
+                    t = int(km.time.timestamp())
+                    hull_obs.append((key, ship.name, t, t, None))
         for key in km_affiliation:
             if key not in actor_info:
                 actor_info[key] = {"key": key, "kind": ActorKind.PILOT, "name": key[2:], "from_killmail": True}
+        resolved = resolve.resolve_names(pilot_names | {key[2:] for key in km_affiliation})
 
         corp_ids, alliance_ids = set(), set()
         for rn in resolved.values():
@@ -454,6 +465,7 @@ class FightRebuilder:
                 else:
                     side_index[actor.key] = None
 
+        known_before = fight.participants.exclude(character_id=None).count()
         with transaction.atomic():
             self._take_over_edits()
             sides = self._save_sides(side_index)
@@ -473,9 +485,16 @@ class FightRebuilder:
             self._save_system_and_title(list(used_logs.values()), start, end, sides)
             self._save_store(store)
             fight.start_at, fight.end_at = _dt(start), _dt(end)
-            counted = {actor["key"] for actor in evidence.actors} | set(km_affiliation) if active else set()
+            counted = {actor["key"] for actor in evidence.actors} | on_core_kills if active else set()
             listeners = {listener_keys[log_id] for log_id in active}
+            missing_since = (fight.summary or {}).get("lookups_missing_since")
             fight.summary = self._summary(store, active, counted, listeners, offsets, offset_evidence)
+            if self.failed_lookups:  # tasks.retry_lookups has another go
+                fight.summary["lookups_missing_since"] = missing_since or int(timezone.now().timestamp())
+            elif missing_since or known_before < 2 <= fight.participants.exclude(character_id=None).count():
+                # The kill checks so far went by the few pilots we knew, and with one nothing is found: make another.
+                # The second case is for fights from before we noted what is missing.
+                Fight.objects.filter(pk=fight.pk).update(zkb_coverage="")
             fight.built_version = started_version
             fight.save(update_fields=REBUILT_FIELDS)
         return fight

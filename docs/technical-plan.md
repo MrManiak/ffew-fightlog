@@ -168,11 +168,12 @@ Every task uses `@shared_task` and `get_extension_logger`, passes only IDs as im
 |---|---|---|---|
 | `process_log(log_id)` | 4 | `QueueOnce` keyed on `log_id` | Parse; save PvP engagements and the log's context events. Under a cache lock (`cache.lock("fightlog-clustering")` from django-redis), assign each engagement to a fight and bump the affected fights' `data_version`. Then `rebuild_fight.apply_async(countdown=15)` for each. Passing errors are retried (below); after the last try, or any other error, the log is `failed` and its uploaders are notified. |
 | `rebuild_fight(fight_id)` | 5 | `QueueOnce`, `once={"keys": ["fight_id"], "graceful": True, "unlock_before_run": True}`, plus a non-blocking per-fight `cache.lock`. If the lock is held: `self.retry(countdown=10)` | Exits at once if `built_version == data_version`. Otherwise runs §5.2–5.5, sets `built_version` to the `data_version` it started from, and schedules `link_zkill` if no finished check went by the logs the fight has now (`zkb_coverage`): after 5 s, or after 5 minutes if the last check is less than 10 minutes old, so that uploads coming one by one share a check. For a fight that ended over a day ago it queues `link_old_fights` instead, unless the last check is that recent. It also rebuilds other fights that still have a kill that is now this fight's (§6). Passing errors are retried (below). |
+| `retry_lookups(fight_id)` | 6 | `QueueOnce` keyed on `fight_id` | Bumps `data_version` and queues `rebuild_fight` if ESI didn't answer everything during the fight's last rebuild (below). |
 | `link_zkill(fight_id, recheck=0)` | 6 | `QueueOnce` keyed on both, plus a non-blocking per-fight `cache.lock`. If the lock is held: `self.retry(countdown=60)` | Runs §6. If links are new or changed their role, or the system changed, it bumps `data_version` and queues `rebuild_fight`. If the logs changed while it ran, it queues a rebuild too, which queues the next check. Then it queues the first of +1h, +6h and +24h after the fight's end that is still ahead, because zKill withholds killmails younger than 5 minutes and pilots post kills late. A recheck within 10 minutes of a check of the same logs asks nothing. If zKillboard can't be reached it tries again after 5 minutes, or when a 429 says, up to 5 times. A run that gives up still queues the next recheck. |
 | `link_old_fights()` | 8 | `QueueOnce`, `once={"graceful": True, "unlock_before_run": True}`, plus one non-blocking `cache.lock`. If the lock is held it queues itself again after 10 s. `acks_late`, so that a crashed worker doesn't end the chain: Redis delivers the run again after its visibility timeout (1 h) | Checks one fight that ended over a day ago and has logs no finished check went by, as `link_zkill` does, then queues itself for the next one. Fights never checked come first, then the latest. If zKillboard can't be reached it waits 5 minutes. A fight whose check fails goes behind the others, and after 5 failures it is left alone for a day. |
 | `post_fight_to_discord(post_id)` | 3 | `QueueOnce` keyed on `post_id` | Runs §7. On a 429 it retries with `eta=retry_at`. |
 | `reparse_all()` | 8 | `QueueOnce` | Triggered from the admin or `fightlog_reparse` after a parser upgrade. Re-parses every log whose `parser_version` is older than the current one, including `no_pvp` logs still within retention. |
-| `purge_expired_logs()` | 8 | `QueueOnce` | Daily. Deletes `no_pvp` logs past `purge_after`, and purges deleted fights past theirs (§4.5). Before that, it queues at priority 8 what failed or lost tasks left behind: `process_log` for logs that got stuck (§4.1), `rebuild_fight` for fights whose `built_version` is behind `data_version`, deleted ones included, and `link_old_fights` for checks that failed too often or whose turn was lost. Scheduled through `CELERYBEAT_SCHEDULE`; `install.md` gives the entry, with `apply_offset: True`. |
+| `purge_expired_logs()` | 8 | `QueueOnce` | Daily. Deletes `no_pvp` logs past `purge_after`, and purges deleted fights past theirs (§4.5). Before that, it queues at priority 8 what failed or lost tasks left behind: `process_log` for logs that got stuck (§4.1), `rebuild_fight` for fights whose `built_version` is behind `data_version`, deleted ones included, and also for fights that still miss an answer from ESI, and `link_old_fights` for checks that failed too often or whose turn was lost. Scheduled through `CELERYBEAT_SCHEDULE`; `install.md` gives the entry, with `apply_offset: True`. |
 
 **Why the `rebuild_fight` settings.** By default, celery-once holds its lock from enqueue until the task *finishes*. So with default options:
 - any upload that lands during a rebuild is silently dropped
@@ -188,6 +189,11 @@ Every task uses `@shared_task` and `get_extension_logger`, passes only IDs as im
 - `self.retry()` queues the next run without asking celery-once, so it is never dropped. celery-once releases the lock of `process_log` only after the last run. An upload in between therefore can't queue a second run, and the uploader is notified once.
 - `rebuild_fight` releases its lock when it starts. While it waits for a retry, an upload or edit queues a rebuild of its own and doesn't have to wait. The retry then finds the fight built and does nothing. It counts its failures in an argument, because Celery's own count also includes the waits for the per-fight lock.
 - A fight whose rebuild fails every time gets at most four runs per upload or edit, and at most four a day from `purge_expired_logs`.
+
+**When ESI doesn't answer.** A rebuild carries on without the answer, but notes it (`resolve.noting_failures`), and `Fight.summary` gets `lookups_missing_since`, the time of the first such rebuild. The fight page then says that something is missing. An answer that the request is wrong (4xx, except the rate limits 420 and 429) is not an outage, and neither is a failed refresh of a corporation or alliance we have an older answer for.
+- After such a rebuild, `retry_lookups` is queued with a countdown as long as the answer has been missing, but at least 5 and at most 45 minutes (`LOOKUP_WAIT`). It stops after 6 hours (`LOOKUP_GIVE_UP`), and the daily task has another go.
+- It is a task of its own because celery-once would drop every rebuild for an upload while a rebuild waits in the queue.
+- The rebuild that gets every answer drops the note and clears `zkb_coverage`: the kill checks so far went by the few pilots we knew. So does a rebuild that takes a fight from fewer than two known pilots to two or more.
 
 **`--sync`.** `fightlog_reparse --sync` and `fightlog_rebuild --sync` name each log or fight that fails and carry on with the others. `fightlog_reparse` then rebuilds every fight it touched, also after Ctrl+C. If anything failed, the command ends with an error. A log that failed stays *parsing*, so that the daily task tries it again.
 
@@ -329,6 +335,7 @@ Added in v0.3.0. Only users with `curate_fights` can delete, restore or purge a 
 ### 5.2 Identity resolution (`services/resolve.py`, `analysis/hulls.py`, `analysis/attribution.py`)
 
 - **Names from labels:** looked up in batches through `PostUniverseIds` (≤ 500 names per call), then `PostCharactersAffiliation` (≤ 1000 IDs per call), and cached in `ResolvedName`. Corporation and alliance tickers and names come from `GetCorporationsCorporationId` and `GetAlliancesAllianceId`, cached in `Corporation` and `Alliance`. Fleet lines give character IDs directly.
+- **Names from killmails:** IDs are looked up through `PostUniverseNames`, which has no affiliation. Their `ResolvedName` rows have no `corporation_id` until the pilot is needed in a fight. Then the affiliation is asked for, however new the row is.
 - **The provider** lives in `fightlog/providers.py`:
   ```python
   esi = ESIClientProvider(ua_appname="ffew-fightlog", ua_version=__version__,
@@ -340,7 +347,7 @@ Added in v0.3.0. Only users with `curate_fights` can delete, restore or purge a 
                   "GetUniverseRegionsRegionId"])
   ```
 - **Tickers.** The `[CORP]` in damage labels is the corporation ticker at fight time. Alliance tickers come from overview labels when the listener's label includes them (the stock label does), otherwise from affiliation lookups. ESI only returns current affiliations, so display and grouping prefer data from the time of the fight:
-  1. killmail affiliations
+  1. killmail affiliations. Everyone on a core kill is a participant. A related kill only says something about pilots who are participants anyway
   2. the ticker in the log. It means the corporation whose ESI ticker it is, never the one cached for a pilot seen with it. If no known corporation has that ticker, it is kept without an ID or an alliance
   3. cached ESI affiliations, for pilots without a ticker, or while the ticker of the cached corporation can't be checked (then for that pilot only)
 
@@ -429,9 +436,9 @@ Inputs:
 - the bucket size: 5, 10, 30 or 60 s
 
 Outputs:
-- **Timeline:** per bucket, in and out values for damage, reps (by type), neut/nos GJ, jams and tackle, plus friendly fire and damage to missiles (`missile_out`, out only) as their own series. "Out" means the source is in the perspective. "In" means the target is in the perspective. Core and related killmail markers are included.
+- **Timeline:** per bucket, in and out values for damage, reps (by type), neut/nos GJ, jams and tackle, plus damage to missiles (`missile_out`, out only) and friendly fire as their own series. Friendly fire is one line on the chart (`friendly_fire`) and has `ff_out` and `ff_in` for the tile. For a side these are the same. "Out" means the source is in the perspective. "In" means the target is in the perspective. Core and related killmail markers are included.
 - **Per-pilot table:**
-  - damage dealt and taken, friendly fire dealt, and damage dealt to missiles
+  - damage dealt and taken, friendly fire dealt and taken, and damage dealt to missiles
   - hit % and the hit-quality histogram
   - reps given and received (shield, armor, hull)
   - cap given and received
@@ -440,7 +447,9 @@ Outputs:
   - scrams and disruptions applied and received
   - `has_log`
   - row breakdowns by weapon and by target
-- **Targets table:** for each pilot that took damage, the time from first hit to the kill (from the killmail) or the last hit, damage taken, number of shooters, and reps received in that window.
+- **Targets table:** for each pilot that took damage, the time from first hit to the kill (from the killmail) or the last hit, damage taken, friendly fire taken, number of shooters, and reps received in that window.
+  - The kill is the pilot's first loss since the first hit (2 s of slack for the clocks). With a selected window, it must lie in it. Without one, any core kill counts, and a related kill only if it is no later than the last event.
+  - Damage and shooters are those of other sides. Hits by the pilot's own side set the times only when nobody else hit the pilot.
 - **Drill-down:** the events for a time range, filtered by perspective and kind, paginated, each with its source log and line number.
 - **Cell states:**
   - *complete*: the pilot has an active log
@@ -450,7 +459,7 @@ Outputs:
 - **Metric rules:**
   - Damage to charges in flight (missiles, bombs, probes) is its own figure, `missile_out`, and is never part of damage dealt. A target is a charge when its actor's `kind` in the store is `charge`, so no flag and no re-parse is involved.
   - Damage to drones, deployables and structures is kept out of pilot totals unless `non_ships=1` is passed.
-  - Friendly fire (source and target on the same side) is kept out of damage dealt.
+  - Friendly fire (source and target on the same side) is kept out of damage dealt and taken.
   - Hit % is hits ÷ (hits + misses), computed per shooter and weapon group, and only for weapon groups that can miss: turrets, drones and fighters. Everything else is *n/a*. In the corpus, missiles (210,072 lines) and smartbombs (109,049 lines) always "Hit".
 - **Caching:** the default view is precomputed into `Fight.summary` during rebuild. Any other view is cached in the Django cache (Redis) under `fightlog:agg:{fight}:{built_version}:{sha1(logset)}:{perspective}:{bucket}` for 24 h. A new `built_version` invalidates all of them.
 
@@ -462,7 +471,7 @@ Outputs:
    - Older fights: `/{entity}ID/{id}/year/{Y}/month/{M}/page/{n}/`.
    - Results are newest-first, 200 per page, so paging stops as soon as killmails are older than the window start minus 15 minutes. The entity modifier always comes first in the path.
 3. **Core kills:** killmails in [first log event − 2 min, last log event + 5 min] that involve at least two fight participants.
-4. **Expansion:** for up to `FIGHTLOG_ZKB_EXPANSION_ROUNDS` (2) rounds, add killmails within `FIGHTLOG_ZKB_EXPANSION_MINUTES` (15) of the current window that share at least two participants. These kills, and core kills in other systems, have role `related`.
+4. **Expansion:** for up to `FIGHTLOG_ZKB_EXPANSION_ROUNDS` (2) rounds, add killmails within `FIGHTLOG_ZKB_EXPANSION_MINUTES` (15) of the current window that share at least two participants. The window grows once per round, to the outermost kills found in it, so two rounds reach 30 minutes at most. If every kill moved it, one round would follow a whole evening of kills. These kills, and core kills in other systems, have role `related`.
    - Example: Kmcpilot's Sabre (20:14:34, J-space system 31002133, three shared pilots) joins as related.
    - Example: the 20:06:46 Omen Navy Issue kill shares only its victim, so it doesn't join.
 5. **System:**

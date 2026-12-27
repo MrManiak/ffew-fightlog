@@ -14,6 +14,8 @@ SERIES = (
     "damage_out",
     "damage_in",
     "friendly_fire",
+    "ff_out",
+    "ff_in",
     "missile_out",
     "rep_out",
     "rep_in",
@@ -39,6 +41,7 @@ F_AOE, F_CAN_MISS, F_NON_SHIP, F_OBSERVED = (
     int(Flag.OBSERVED),
 )
 MAX_WINDOW_BUCKETS = 20000  # a selected window wider than this is drawn over its events only
+KILL_CLOCK_SLACK = 2  # seconds that a hit may be logged after the killmail it led to
 
 
 def _missile_targets(actors: list[dict]) -> list[bool]:
@@ -81,6 +84,7 @@ def _new_row(key: str, info: dict) -> dict:
         "damage_out": 0,
         "damage_in": 0,
         "ff_out": 0,
+        "ff_in": 0,
         "missile_out": 0,
         "non_ship_out": 0,
         "hits": 0,
@@ -99,6 +103,66 @@ def _new_row(key: str, info: dict) -> dict:
         "tackle_out": 0,
         "tackle_in": 0,
     }
+
+
+def _hit(targets: dict[str, dict], key: str, shooter: str, t: int, amount: int, same_side: bool) -> None:
+    """Count a hit in the targets table. ``other`` and ``own`` are the first and last hit by other sides and by the
+    pilot's own."""
+    tr = targets.get(key)
+    if tr is None:
+        tr = targets[key] = {"damage": 0, "ff": 0, "shooters": set(), "other": None, "own": None}
+    by = "own" if same_side else "other"
+    tr[by] = (tr[by][0] if tr[by] else t, t)
+    tr["ff" if same_side else "damage"] += amount
+    if not same_side:
+        tr["shooters"].add(shooter)
+
+
+def _death(kills: list[dict], key: str, first_hit: int, end: int, window: tuple[int, int] | None) -> int | None:
+    """When a target died: the pilot's first loss since the first hit, if it is part of what the table covers.
+
+    That is the selected window. Without one it is the whole fight, which a core kill is part of by definition, and a
+    related kill only while the logs run.
+    """
+    losses = [kill for kill in kills if kill.get("victim_key") == key and kill["time"] >= first_hit - KILL_CLOCK_SLACK]
+    if window is not None:
+        losses = [kill for kill in losses if window[0] <= kill["time"] <= window[1]]
+    else:
+        losses = [kill for kill in losses if kill.get("role") != "related" or kill["time"] <= end]
+    return max(min(kill["time"] for kill in losses), first_hit) if losses else None
+
+
+def _target_rows(
+    targets: dict[str, dict],
+    reps: dict[str, list[tuple[int, int]]],
+    participants: dict[str, dict],
+    kills: list[dict],
+    end: int | None,
+    window: tuple[int, int] | None,
+) -> list[dict]:
+    """The targets table. Hits by the pilot's own side set the times only when nobody else hit the pilot."""
+    rows = []
+    for key, tr in targets.items():
+        first, last = tr["other"] or tr["own"]
+        died = _death(kills, key, first, end, window)
+        stop = last if died is None else died
+        rows.append(
+            {
+                "key": key,
+                "name": participants.get(key, {}).get("name", key),
+                "side": participants.get(key, {}).get("side"),
+                "first_hit": first,
+                "end": stop,
+                "seconds": stop - first,
+                "died": died is not None,
+                "damage": tr["damage"],
+                "ff": tr["ff"],
+                "shooters": len(tr["shooters"]),
+                "reps": sum(amount for t, amount in reps.get(key, ()) if first <= t <= stop),
+            }
+        )
+    rows.sort(key=lambda r: (-r["damage"], -r["ff"]))
+    return rows
 
 
 def aggregate(
@@ -140,6 +204,7 @@ def aggregate(
     n = len(store)
     rows: dict[str, dict] = {}
     targets: dict[str, dict] = {}
+    reps: dict[str, list[tuple[int, int]]] = defaultdict(list)
     timeline: dict[int, list[int]] = defaultdict(lambda: [0] * len(SERIES))
     series_index = {name: i for i, name in enumerate(SERIES)}
     seen_dups: set[int] = set()
@@ -202,8 +267,13 @@ def aggregate(
                 continue
             if same_side:
                 bucket_row[series_index["friendly_fire"]] += amount if (out or inc) else 0
+                bucket_row[series_index["ff_out"]] += amount if out else 0
+                bucket_row[series_index["ff_in"]] += amount if inc else 0
                 if src_row:
                     src_row["ff_out"] += amount
+                if tgt_row:
+                    tgt_row["ff_in"] += amount
+                    _hit(targets, alias[d], alias[s], t, amount, same_side=True)
                 continue
             if out:
                 bucket_row[series_index["damage_out"]] += amount
@@ -218,13 +288,7 @@ def aggregate(
                         src_row["quality"][q] += 1
             if tgt_row:
                 tgt_row["damage_in"] += amount
-                key = alias[d]
-                tr = targets.get(key)
-                if tr is None:
-                    tr = targets[key] = {"key": key, "first": t, "last": t, "damage": 0, "shooters": set(), "reps": 0}
-                tr["last"] = t
-                tr["damage"] += amount
-                tr["shooters"].add(alias[s])
+                _hit(targets, alias[d], alias[s], t, amount, same_side=False)
         elif kind == K_MISS:
             if src_row and not same_side:
                 src_row["misses"] += 1
@@ -238,9 +302,7 @@ def aggregate(
                 src_row["rep_out"][field] += amount
             if tgt_row:
                 tgt_row["rep_in"][field] += amount
-                tr = targets.get(alias[d])
-                if tr is not None:
-                    tr["reps"] += amount
+                reps[alias[d]].append((t, amount))
         else:
             name = {K_CAP: "cap", K_NEUT: "neut", K_NOS: "nos", K_JAM: "jam"}.get(kind)
             if name is None and kind in K_TACKLE:
@@ -266,37 +328,13 @@ def aggregate(
     else:
         full = []
     series = {name: [timeline[t][i] if t in timeline else 0 for t in full] for i, name in enumerate(SERIES)}
-    deaths = {}
-    for kill in kills or []:
-        key = kill.get("victim_key")
-        if key and (key not in deaths or kill["time"] < deaths[key]):
-            deaths[key] = kill["time"]
     pilot_rows = []
-    for key, r in rows.items():
+    for r in rows.values():
         shots = r["hits"] + r["misses"]
         r["hit_pct"] = round(100.0 * r["hits"] / shots, 1) if shots else None
         r["states"] = _cell_states(r)
         pilot_rows.append(r)
     pilot_rows.sort(key=lambda r: (r["side"] is None, r["side"] if r["side"] is not None else 99, -r["damage_out"]))
-    target_rows = []
-    for key, tr in targets.items():
-        died = deaths.get(key)
-        stop = died if died is not None and died >= tr["first"] else tr["last"]
-        target_rows.append(
-            {
-                "key": key,
-                "name": participants.get(key, {}).get("name", key),
-                "side": participants.get(key, {}).get("side"),
-                "first_hit": tr["first"],
-                "end": stop,
-                "seconds": stop - tr["first"],
-                "died": died is not None,
-                "damage": tr["damage"],
-                "shooters": len(tr["shooters"]),
-                "reps": tr["reps"],
-            }
-        )
-    target_rows.sort(key=lambda r: -r["damage"])
     totals: dict = defaultdict(lambda: defaultdict(int))
     for r in pilot_rows:
         side_key = "unknown" if r["side"] is None else str(r["side"])
@@ -312,7 +350,7 @@ def aggregate(
         "labels": full,
         "series": series,
         "pilots": pilot_rows,
-        "targets": target_rows,
+        "targets": _target_rows(targets, reps, participants, kills or [], end, window),
         "totals": {k: dict(v) for k, v in totals.items()},
         "perspective": str(perspective),
         "window": list(window) if window else None,
@@ -397,8 +435,9 @@ def pilot_breakdown(
     A weapon's ``damage``, ``hits`` and ``misses`` add up to the pilot's row in the table. What the table
     leaves out of "Dmg out" is reported beside it: ``ff`` (friendly fire), ``missile`` (missiles in flight),
     ``non_ship`` (drones and structures, unless they are included) and ``other`` (NPCs and others outside
-    the fight). ``only_log`` mirrors a log perspective, under which the table counts that one log, and
-    ``window`` the table's time window.
+    the fight). Likewise ``damaged_by`` has who did "Dmg in", and ``ff_by`` who did "FF in", the pilot's own side.
+    ``only_log`` mirrors a log perspective, under which the table counts that one log, and ``window`` the
+    table's time window.
     """
     actors = store.actors
     alias = [participants.get(a["key"], {}).get("alias", a["key"]) for a in actors]
@@ -410,6 +449,7 @@ def pilot_breakdown(
     )
     targets: dict[str, int] = defaultdict(int)
     sources: dict[str, int] = defaultdict(int)
+    own_side: dict[str, int] = defaultdict(int)
     reppers: dict[str, int] = defaultdict(int)
     ewar: dict[str, int] = defaultdict(int)
     seen = set()
@@ -447,8 +487,8 @@ def pilot_breakdown(
         elif not is_party[tgt]:
             continue
         elif kind == K_DAMAGE:
-            if not same_side:
-                sources[name_s] += amount
+            if include_non_ships or not flags & F_NON_SHIP:
+                (own_side if same_side else sources)[name_s] += amount
         elif kind == K_MISS:
             if s == key and not same_side:
                 weapons[store.module_name(module) or "?"]["misses"] += 1
@@ -465,6 +505,7 @@ def pilot_breakdown(
         "weapons": sorted(({"name": k, **v} for k, v in shown), key=lambda r: (-r["damage"], -r["ff"], r["name"])),
         "targets": top(targets),
         "damaged_by": top(sources),
+        "ff_by": top(own_side),
         "repped_by": top(reppers),
         "ewar_by": top(ewar),
     }

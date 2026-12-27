@@ -14,7 +14,7 @@ from fightlog.analysis.aggregate import Perspective, aggregate, drilldown, pilot
 from fightlog.analysis.identity import display_name
 from fightlog.analysis.store import FIGHT_COLUMNS, EventStore
 from fightlog.catalog import load_catalog
-from fightlog.models import CombatLog, Fight, Participant, Side
+from fightlog.models import CombatLog, Fight, FightKillmail, Participant, ResolvedName, Side
 
 _LRU: "OrderedDict[tuple, EventStore]" = OrderedDict()
 _LRU_SIZE = 4
@@ -111,10 +111,22 @@ def parse_logs_param(fight: Fight, value: str | None) -> set[int]:
     return wanted
 
 
+def kill_links(fight: Fight) -> list[FightKillmail]:
+    """The fight's kills by time. ``victim_name`` is set on each: who is lost in a related kill need not be in the
+    fight."""
+    links = list(fight.fight_killmails.select_related("killmail", "victim_participant").order_by("killmail__time"))
+    others = {link.killmail.victim_character_id for link in links if not link.victim_participant} - {None}
+    names = dict(ResolvedName.objects.filter(character_id__in=others).values_list("character_id", "name"))
+    for link in links:
+        victim = link.victim_participant
+        link.victim_name = victim.name if victim else names.get(link.killmail.victim_character_id)
+    return links
+
+
 def kills_for(fight: Fight) -> list[dict]:
     catalog = load_catalog()
     out = []
-    for link in fight.fight_killmails.select_related("killmail", "victim_participant"):
+    for link in kill_links(fight):
         km = link.killmail
         out.append(
             {
@@ -122,7 +134,7 @@ def kills_for(fight: Fight) -> list[dict]:
                 "time": int(km.time.timestamp()),
                 "role": link.role,
                 "victim_key": link.victim_participant.key if link.victim_participant else None,
-                "victim": link.victim_participant.name if link.victim_participant else None,
+                "victim": link.victim_name,
                 "side": link.victim_participant.side_id if link.victim_participant else None,
                 "ship_type_id": km.victim_ship_type_id,
                 "ship": getattr(catalog.by_id(km.victim_ship_type_id), "name", None),
@@ -131,7 +143,6 @@ def kills_for(fight: Fight) -> list[dict]:
                 "url": km.zkb_url,
             }
         )
-    out.sort(key=lambda k: k["time"])
     return out
 
 
@@ -146,7 +157,7 @@ def default_side(fight: Fight) -> Side | None:
 
 # Bump when aggregate() counts differently or returns other fields, so results cached by
 # an older version are not served after an upgrade.
-RESULT_VERSION = 2
+RESULT_VERSION = 3
 
 
 def _cache_key(fight: Fight, *parts) -> str:

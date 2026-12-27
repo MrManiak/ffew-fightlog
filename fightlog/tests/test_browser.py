@@ -11,6 +11,7 @@ The pages load Bootstrap, Chart.js and DataTables from their CDNs, as Alliance A
 """
 
 import os
+import re
 import threading
 from unittest import mock, skipUnless
 from urllib.parse import parse_qs, urlsplit
@@ -103,6 +104,27 @@ MISSILES_JS = """() => {
     };
 }"""
 
+# Where damage from the own side shows on the page, beside what the analysis says it should be.
+FRIENDLY_FIRE_JS = """() => {
+    const r = window.fightlog.lastResult();
+    const heads = (table) => Array.from(table.querySelectorAll('thead th')).map((th) => th.textContent.trim());
+    const sum = (list) => list.reduce((a, b) => a + b, 0);
+    const column = (selector, name) => Array.from(document.querySelectorAll(selector)).flatMap((table) =>
+        Array.from(table.querySelectorAll('tbody tr')).map((row) => row.children[heads(table).indexOf(name)].textContent));
+    const tile = document.querySelectorAll('#totals [data-total="Friendly fire"] [title]');
+    const worst = r.pilots.filter((p) => !p.damage_in).reduce((a, b) => (b.ff_in > a.ff_in ? b : a));
+    return {
+        tile: Array.from(tile).map((t) => t.title),
+        out: sum(r.series.ff_out).toLocaleString(),
+        in: sum(r.series.ff_in).toLocaleString(),
+        columns: ['FF out', 'FF in'].map((name) => column('table.fl-pilots', name)),
+        expectedColumns: ['ff_out', 'ff_in'].map((name) => sum(r.pilots.map((p) => p[name]))),
+        targets: column('#targets-table', 'Friendly fire'),
+        expectedTargets: r.targets.map((t) => t.ff.toLocaleString()),
+        worst: {key: worst.key, name: worst.name, text: worst.ff_in.toLocaleString()},
+    };
+}"""
+
 # What the page shows and keeps about the logs: the ticked boxes, the analysis, the address and the browser's storage.
 LOGS_JS = """() => {
     const saved = JSON.parse(localStorage.getItem(`fightlog-fight-${document.getElementById('fight-root').dataset.fightId}`));
@@ -129,7 +151,7 @@ CHART_JS = """() => {
         rows: shown('table.fl-pilots tbody tr'),
         pilots: r.pilots.length,
         targets: shown('#targets-table tbody tr'),
-        expectedTargets: Math.min(r.targets.length, 50),
+        expectedTargets: Math.min(r.targets.length, 100),
         caption: document.querySelector('#totals .w-100').textContent,
     };
 }"""
@@ -141,7 +163,7 @@ TOOLTIP_QUIET_JS = """() => {
 }"""
 
 # A pilot who is in the fight only as a killmail's victim: no log saw them do or take anything.
-QUIET_PILOT = "pilot:p:Pilot 073"
+QUIET_PILOT = "pilot:p:Pilot 083"
 
 # The first stretch of so many buckets without a value in any line but with a death, as fractions of the plot's width.
 QUIET_STRETCH_JS = """(length) => {
@@ -373,6 +395,35 @@ class FightPageTest(BrowserTestCase):
         self.assertNotIn("Drones & missiles", heads)
         total = page.locator("#weapons-table tfoot td").nth(heads.index("Missiles"))
         self.assertEqual(total.inner_text(), best["text"])
+
+    def test_damage_from_the_own_side_shows_beside_the_damage_from_others(self):
+        self.open_fight()
+        page = self.page
+        shown = page.evaluate(FRIENDLY_FIRE_JS)
+        # What a side deals to itself it also takes: one figure.
+        self.assertEqual(shown["tile"], [f"Friendly fire: {shown['out']}"])
+        self.assertEqual(shown["out"], shown["in"])
+        columns = [sum(int(re.sub(r"\D", "", cell) or 0) for cell in cells) for cells in shown["columns"]]
+        self.assertEqual(columns, shown["expectedColumns"])
+        self.assertGreater(columns[1], 0)
+        self.assertEqual(shown["targets"], shown["expectedTargets"])
+
+        # A pilot whom only the own side hit is in Targets, and the pop-up says by whom.
+        worst = shown["worst"]
+        page.locator("#targets-table tbody tr", has_text=worst["name"]).locator("a.fl-pilot").click()
+        page.wait_for_selector("#weapons-table tfoot")
+        self.assertIn("Friendly fire from", page.locator("#drill-modal h6").all_inner_texts())
+        self.assertNotIn("Damaged by", page.locator("#drill-modal h6").all_inner_texts())
+        self.close_modal()
+
+        # Seen from that pilot, what went out and what came in are two figures.
+        page.select_option("#perspective", f"pilot:{worst['key']}")
+        page.wait_for_function(
+            "(text) => document.querySelector('#totals .w-100').textContent.includes(text)", arg=worst["name"]
+        )
+        shown = page.evaluate(FRIENDLY_FIRE_JS)
+        self.assertEqual(shown["in"], worst["text"])
+        self.assertEqual(shown["tile"], [f"Friendly fire out: {shown['out']}", f"Friendly fire in: {shown['in']}"])
 
     def test_chart_click_shows_the_events_in_that_bucket(self):
         self.open_fight()

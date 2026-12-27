@@ -1,9 +1,12 @@
 """Names, affiliations, tickers and solar systems (technical plan §5.2).
 
 ESI is called through thin wrappers so tests can replace them. Failures are logged
-and skipped: a fight still rebuilds from log tickers when ESI is down.
+and skipped: a fight still rebuilds from log tickers when ESI is down. ``noting_failures``
+tells the caller that something is missing, so that it can ask again later.
 """
 
+from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import timedelta
 
 from django.utils import timezone
@@ -17,6 +20,28 @@ logger = get_extension_logger(__name__)
 
 NAME_MAX_AGE = timedelta(days=30)
 ORG_MAX_AGE = timedelta(days=7)
+
+_failed: ContextVar[list[str] | None] = ContextVar("fightlog_failed_lookups", default=None)
+
+
+@contextmanager
+def noting_failures():
+    """Gives a list of the lookups that ESI didn't answer while this was open."""
+    failed: list[str] = []
+    token = _failed.set(failed)
+    try:
+        yield failed
+    finally:
+        _failed.reset(token)
+
+
+def _failure(what: str, ex: Exception, has_old_answer: bool = False) -> None:
+    logger.warning("ESI %s lookup failed: %s", what, ex)
+    failed, status = _failed.get(), getattr(ex, "status_code", None)
+    # ESI did answer if it says that the request is wrong (4xx), and would say so again. Its rate limits are 4xx too.
+    is_outage = status is None or status >= 500 or status in (420, 429)
+    if failed is not None and is_outage and not has_old_answer:
+        failed.append(what)
 
 
 def _plain(obj):
@@ -86,7 +111,7 @@ def _store_affiliations(rows_by_id: dict[int, ResolvedName]) -> bool:
         try:
             affiliations = esi_affiliations(chunk)
         except Exception as ex:  # noqa: BLE001 - ESI is optional
-            logger.warning("ESI affiliation lookup failed: %s", ex)
+            _failure("affiliation", ex)
             return False
         for row in affiliations:
             rn = rows_by_id.get(row.get("character_id"))
@@ -99,7 +124,8 @@ def _store_affiliations(rows_by_id: dict[int, ResolvedName]) -> bool:
 def resolve_names(names, since=None) -> dict[str, ResolvedName]:
     """Character names → ResolvedName rows (character_id None when no such character).
 
-    ``since``: ask again for those last asked before then.
+    ``since``: ask again for those last asked before then. A character without a corporation is always asked for:
+    ``resolve_character_ids`` stores no more than the name.
     """
     wanted = {n for n in names if n and len(n) <= 100}
     if not wanted:
@@ -119,7 +145,7 @@ def resolve_names(names, since=None) -> dict[str, ResolvedName]:
                     if original:
                         resolved[original] = row["id"]
         except Exception as ex:  # noqa: BLE001
-            logger.warning("ESI name lookup failed: %s", ex)
+            _failure("name", ex)
             return found
         rows: dict[int, ResolvedName] = {}
         for name in stale:
@@ -142,6 +168,15 @@ def resolve_names(names, since=None) -> dict[str, ResolvedName]:
                     "resolved_at": now,
                 },
             )
+    bare = {
+        rn.character_id: rn
+        for name, rn in found.items()
+        if name not in stale and rn.character_id and not rn.corporation_id
+    }
+    if bare and _store_affiliations(bare):
+        for rn in bare.values():
+            rn.resolved_at = now
+        ResolvedName.objects.bulk_update(bare.values(), ["corporation_id", "alliance_id", "resolved_at"])
     return found
 
 
@@ -157,7 +192,7 @@ def resolve_character_ids(ids) -> dict[int, str]:
         try:
             rows = esi_universe_names(chunk)
         except Exception as ex:  # noqa: BLE001
-            logger.warning("ESI ID lookup failed: %s", ex)
+            _failure("ID", ex)
             break
         for row in rows:
             if row.get("category") == "character":
@@ -181,7 +216,7 @@ def corporations(ids) -> dict[int, Corporation]:
         try:
             data = esi_corporation(corp_id)
         except Exception as ex:  # noqa: BLE001
-            logger.warning("ESI corporation %s lookup failed: %s", corp_id, ex)
+            _failure(f"corporation {corp_id}", ex, has_old_answer=corp_id in found)
             continue
         found[corp_id], _ = Corporation.objects.update_or_create(
             id=corp_id,
@@ -205,7 +240,7 @@ def alliances(ids) -> dict[int, Alliance]:
         try:
             data = esi_alliance(alliance_id)
         except Exception as ex:  # noqa: BLE001
-            logger.warning("ESI alliance %s lookup failed: %s", alliance_id, ex)
+            _failure(f"alliance {alliance_id}", ex, has_old_answer=alliance_id in found)
             continue
         found[alliance_id], _ = Alliance.objects.update_or_create(
             id=alliance_id,
@@ -239,7 +274,7 @@ def solar_system(system_id: int | None) -> SolarSystem | None:
             constellation = esi_constellation(data["constellation_id"])
             region = esi_region(constellation["region_id"])
         except Exception as ex:  # noqa: BLE001
-            logger.warning("ESI system %s lookup failed: %s", system_id, ex)
+            _failure(f"system {system_id}", ex)
             return None
         defaults = {
             "name": data.get("name", str(system_id)),

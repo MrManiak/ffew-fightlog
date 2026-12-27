@@ -26,6 +26,10 @@ PASSING_ERRORS = (LockBusy, OperationalError, InterfaceError)  # the same work c
 # Seconds to wait after a passing error, once per retry. Together longer than a worker that crashed
 # while it assigned a log to its fights holds up the others (300 s).
 RETRY_DELAYS = (30, 120, 300)
+# What ESI didn't answer is asked again after as long as it has been missing, within these limits (seconds). A
+# waiting task must run within an hour, or Redis delivers it twice. Then the daily task has another go.
+LOOKUP_WAIT = (300, 2700)
+LOOKUP_GIVE_UP = 6 * 3600
 
 
 def _notify_uploaders(log: CombatLog, title: str, message: str, level: str = "danger") -> None:
@@ -74,6 +78,26 @@ def _rebuild(fight_id: int) -> None:
     queue_rebuilds(outdated, countdown=2)
     if not zkb.is_covered(fight):
         queue_check(fight)
+    missing_since = fight.summary.get("lookups_missing_since")
+    if missing_since is not None:
+        waited = int(timezone.now().timestamp()) - missing_since
+        if waited < LOOKUP_GIVE_UP:
+            wait = min(max(waited, LOOKUP_WAIT[0]), LOOKUP_WAIT[1])
+            retry_lookups.apply_async(args=[fight.pk], countdown=wait, priority=6)
+
+
+@shared_task(base=QueueOnce, once={"graceful": True})
+def retry_lookups(fight_id: int) -> None:
+    """Rebuild a fight whose last rebuild got no answer from ESI for some pilots, corporations or alliances.
+
+    A task of its own: a rebuild that waits this long would keep the rebuilds for new uploads out of the queue.
+    """
+    from fightlog.services.fights import bump_versions, queue_rebuilds
+
+    fights = Fight.objects.filter(pk=fight_id, deleted_at=None, summary__has_key="lookups_missing_since")
+    if fights.exists():
+        retry_conflicts(bump_versions, [fight_id])
+        queue_rebuilds([fight_id], countdown=2)
 
 
 @shared_task(
@@ -254,11 +278,13 @@ def _queue_left_behind() -> None:
     Whatever still has its task in the queue is not queued twice. After an outage this can be a lot,
     so every other task goes first.
     """
-    from fightlog.services.fights import queue_rebuilds
+    from fightlog.services.fights import bump_versions, queue_rebuilds
     from fightlog.services.ingest import stuck_logs
 
     for log_id in stuck_logs().values_list("pk", flat=True):
         process_log.apply_async(args=[log_id], priority=8)
+    unanswered = Fight.objects.filter(deleted_at=None, summary__has_key="lookups_missing_since")
+    retry_conflicts(bump_versions, list(unanswered.values_list("pk", flat=True)))
     behind = Fight.objects.filter(built_version__lt=F("data_version"))
     # No countdown: a worker takes a task that waits for its time out of the queue, and then its priority is gone.
     queue_rebuilds(behind.values_list("pk", flat=True), countdown=0, priority=8)

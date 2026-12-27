@@ -22,6 +22,7 @@ from fightlog import app_settings, tasks
 from fightlog.locks import LockBusy, cache_lock
 from fightlog.models import CombatLog, Engagement, Fight, FightKillmail
 from fightlog.services import curation, deletion, ingest, zkb
+from fightlog.services.analysis import kills_for
 from fightlog.services.fights import bump_versions
 from fightlog.services.rebuild import rebuild_fight
 
@@ -317,6 +318,29 @@ class RecheckTest(KillsTestCase):
             evening.edit(fight, "side", side="", keys="p:Pilot 002")
             evening.run()
             self.assertEqual(evening.checks(fight), checks)
+
+    def test_a_roam_before_the_fight_does_not_follow_it_in(self):
+        """Two of ours made a kill every 12 minutes. The last two are related, and who died there wasn't in the fight."""
+        roam = ["19:07", "19:19", "19:31", "19:43", "19:55", "20:07"]
+        self.killmails += [killmail(10 + i, f"{clock}:00", 40 + i, 1, 6, 50 + i) for i, clock in enumerate(roam)]
+        self.killmails.append(killmail(20, "20:19:40", 2, 1, 6, 60))
+        with Evening(self, at("22:30"), self.killmails).active() as evening:
+            self.upload(evening, 1)
+            self.upload(evening, 6)
+            evening.run()
+        fight = Fight.objects.get()
+        self.assertEqual((self.kills(fight, CORE), self.kills(fight, RELATED)), ({1, 20}, {14, 15}))
+        pilots = set(fight.participants.values_list("name", flat=True))
+        self.assertEqual(pilots, {"Pilot 001", "Pilot 002", "Pilot 006", "Pilot 060"})
+        self.assertEqual(sum(fight.summary["pilots"].values()), 4)
+        # The page still says who was lost.
+        page = self.client.get(fight.get_absolute_url())
+        self.assertEqual(
+            [link.victim_name for link in page.context["kills"]], ["Pilot 044", "Pilot 045", "Pilot 002", "Pilot 002"]
+        )
+        self.assertContains(page, "Pilot 045\n")
+        self.assertNotContains(page, "#90000045")
+        self.assertEqual([kill["victim"] for kill in kills_for(fight)][:2], ["Pilot 044", "Pilot 045"])
 
     def test_a_log_that_extends_the_fight_makes_related_kills_count(self):
         self.killmails.append(killmail(2, "20:29:00", 2, 1))

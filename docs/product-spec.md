@@ -205,7 +205,7 @@ This section was checked against about 16,000 local logs (2022–2026), five log
   - Killmail markers appear on the time axis, with related kills marked as such. Clicking a bucket shows the underlying events.
 - **Per-side tables:** one row per pilot, sortable, with a totals row. Columns:
   - Ship(s)
-  - Damage dealt and taken, and friendly fire dealt
+  - Damage dealt and taken, and friendly fire dealt and taken
   - Damage dealt to missiles in flight, when the fight has any
   - Hit % plus a hit-quality breakdown, for turrets, drones and fighters only. Missiles, smartbombs and bombs never miss, so they show "n/a"
   - Reps given and received (shield/armor/hull) and cap transfers
@@ -221,8 +221,8 @@ This section was checked against about 16,000 local logs (2022–2026), five log
   - *unattributed*: ship-type-only actions that couldn't be credited to anyone
 - **Targets table:** for each pilot that took damage, it shows the following. This shows whether focus fire, and the logi answering it, worked.
   - time from first hit to death or last hit
-  - total damage taken
-  - number of shooters
+  - total damage taken from other sides, and from the pilot's own side
+  - number of shooters on other sides
   - reps received over that window
 - **Per-pilot drill-down:** that pilot's own timeline, targets, weapons, who repped them and who ewar'd them.
 - **Log panel:** every contributing log with its listener, uploaders, time range, event counts, parse warnings, and estimated clock offset (flagged when large). A log whose overview label can't be read says so, here and on *My logs*, with a link to the help page.
@@ -249,7 +249,7 @@ This section was checked against about 16,000 local logs (2022–2026), five log
 - **Finding kills.** For each fight, find killmails that involve its resolved participants and fall inside the time window covered by its logs.
 - **Widening the window.** Kills within 15 minutes of the fight that share at least two pilots with it are added as well, for up to two rounds. This catches the tackler who died just before the main fight.
 - **What kills provide:** the system (the most common one among kills inside the log window), losses, ISK destroyed, side evidence, and markers on the timeline. Each kill links to its zKillboard page.
-- **Related kills.** Kills in other systems, or outside the log window, are shown as related.
+- **Related kills.** Kills in other systems, or outside the log window, are shown as related. Pilots who are only on related kills are not listed or counted as pilots of the fight.
 - **One fight per kill.** After a split, each kill belongs to one half only, by its time. When two fights from the same logs both have a kill, it belongs to the one whose logs name more than one of its pilots, or else to the one it is closer to in time. A kill during both can count in both.
 - **Where the system comes from**, in order of trust:
   1. A curator.
@@ -288,7 +288,7 @@ This section was checked against about 16,000 local logs (2022–2026), five log
 - **Damage:** the sum of landed hit amounts.
   - Damage to missiles in flight is its own figure and never counts as damage dealt. Bombs and probes in flight count as missiles here. Missiles fired by NPCs are left out, like every other NPC event.
   - Damage to drones, deployables and structures is tracked separately and left out of pilot totals by default (toggle available).
-  - Friendly fire (damage between pilots on the same side) is shown separately and doesn't count as damage dealt.
+  - Friendly fire (damage between pilots on the same side) is shown separately and doesn't count as damage dealt or taken.
 - **Hit %:** landed hits ÷ (landed hits + misses), per weapon group, for turrets, drones and fighters only. It is shown with the hit-quality distribution. For pilots who didn't upload, incoming hit % is partial.
 - **Reps:** HP restored by remote shield, armor and hull reps. **Cap transfers** are shown separately.
 - **Neuts / nos:** GJ neutralized or drained.

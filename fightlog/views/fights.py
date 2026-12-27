@@ -11,7 +11,7 @@ from django.urls import reverse
 from fightlog import app_settings
 from fightlog.forms import FightSearchForm
 from fightlog.models import DiscordWebhook, Fight, FightRedirect, Participant, Side
-from fightlog.services.analysis import default_side, fight_logs
+from fightlog.services.analysis import default_side, fight_logs, kill_links
 from fightlog.services.curation import side_groups
 from fightlog.services.deletion import retention_label
 from fightlog.services.fights import can_curate, can_edit, can_view
@@ -157,7 +157,7 @@ def fight_detail(request, fight_id: int):
         "logs": logs,
         "pilots": pilots,
         "unknown_actors": unknown_actors,
-        "kills": fight.fight_killmails.select_related("killmail", "victim_participant").order_by("killmail__time"),
+        "kills": kill_links(fight),
         "changes": fight.changes.select_related("user")[:50],
         "can_edit": editable,
         "can_curate": can_curate(request.user),

@@ -30,7 +30,8 @@
         { label: "Cap transfers (GJ)", out: ["cap_out"], in: ["cap_in"], onlyIfAny: true },
         { label: "Jams", out: ["jam_out"], in: ["jam_in"] },
         { label: "Tackle", out: ["tackle_out"], in: ["tackle_in"] },
-        { label: "Friendly fire", out: ["friendly_fire"] },
+        // Within one side, what is dealt is what is taken: only a pilot or a log has two figures.
+        { label: "Friendly fire", out: ["ff_out"], in: ["ff_in"], sameForSide: true },
         { label: "Damage to missiles", out: ["missile_out"], onlyIfAny: true },
     ];
 
@@ -461,7 +462,8 @@
                 return;
             }
             html += `<div class="border rounded px-2 py-1" data-total="${esc(tile.label)}"><div class="small text-body-secondary">${esc(tile.label)}</div><div class="d-flex gap-3">`;
-            html += value(tile.label, tile.out, tile.in ? "out" : "") + (tile.in ? value(tile.label, tile.in, "in") : "") + "</div></div>";
+            const hasIn = tile.in && !(tile.sameForSide && result.perspective.startsWith("side:"));
+            html += value(tile.label, tile.out, hasIn ? "out" : "") + (hasIn ? value(tile.label, tile.in, "in") : "") + "</div></div>";
         });
         box.innerHTML = html;
     }
@@ -505,7 +507,9 @@
             html += `<div class="card mb-3"><div class="card-header d-flex justify-content-between"><span>${esc(name)} — ${rows.length} pilots</span>
                 <span class="small text-body-secondary">grey cells: only what touched uploaders · italic: unattributed</span></div>
                 <div class="card-body table-responsive"><table class="table table-sm table-hover fl-pilots" data-side="${key}"><thead><tr>
-                <th>Pilot</th><th>Ships</th><th>Corp</th><th class="text-end">Dmg out</th><th class="text-end">Dmg in</th><th class="text-end">FF</th>
+                <th>Pilot</th><th>Ships</th><th>Corp</th><th class="text-end">Dmg out</th><th class="text-end">Dmg in</th>
+                <th class="text-end" title="Friendly fire: hits on the pilot's own side. Never part of Dmg out.">FF out</th>
+                <th class="text-end" title="Friendly fire: hits by the pilot's own side. Never part of Dmg in.">FF in</th>
                 ${missilesHead}<th class="text-end">Hit %</th><th class="text-end">Reps out</th><th class="text-end">Reps in</th><th class="text-end">Cap out</th>
                 <th class="text-end">Neut out</th><th class="text-end">Neut in</th><th class="text-end">Jams out/in</th><th class="text-end">Tackle out/in</th><th>Log</th>
                 </tr></thead><tbody>`;
@@ -519,6 +523,7 @@
                     <td class="text-end" data-order="${r.damage_out}">${fmt(r.damage_out)}</td>
                     <td class="text-end" data-order="${r.damage_in}">${fmt(r.damage_in)}</td>
                     <td class="text-end" data-order="${r.ff_out}">${fmt(r.ff_out)}</td>
+                    <td class="text-end" data-order="${r.ff_in}">${fmt(r.ff_in)}</td>
                     ${missiles ? `<td class="text-end" data-order="${r.missile_out}">${fmt(r.missile_out)}</td>` : ""}
                     <td class="text-end" data-order="${r.hit_pct ?? -1}">${r.hit_pct === null ? stateBadge(r, "hit_pct") : r.hit_pct + "%"}</td>
                     <td class="text-end" data-order="${repsOut}">${fmt(repsOut)}</td>
@@ -541,17 +546,20 @@
     }
 
     function renderTargets(result) {
-        const rows = result.targets.slice(0, 50);
+        const rows = result.targets.slice(0, 100);
         if (!rows.length) {
             el("targets").innerHTML = '<span class="text-body-secondary small">No damage in the selected logs.</span>';
             return;
         }
         let html = `<table class="table table-sm" id="targets-table"><thead><tr><th>Pilot</th><th>Side</th><th>First hit</th><th>Until</th>
-            <th class="text-end">Seconds</th><th class="text-end">Damage taken</th><th class="text-end">Shooters</th><th class="text-end">Reps received</th></tr></thead><tbody>`;
+            <th class="text-end">Seconds</th><th class="text-end" title="Hits by other sides, as in Dmg in">Damage taken</th>
+            <th class="text-end" title="Hits by the pilot's own side. Not part of the damage taken.">Friendly fire</th>
+            <th class="text-end" title="Pilots of other sides who hit">Shooters</th>
+            <th class="text-end" title="From the first hit until the loss or the last hit">Reps received</th></tr></thead><tbody>`;
         rows.forEach((r) => {
             html += `<tr><td><a href="#" class="fl-pilot" data-key="${esc(r.key)}">${esc(r.name)}</a></td><td>${esc(sideName(r.side))}</td>
                 <td>${time(r.first_hit)}</td><td>${time(r.end)}${r.died ? ' <span class="badge text-bg-danger">died</span>' : ""}</td>
-                <td class="text-end">${r.seconds}</td><td class="text-end">${fmt(r.damage)}</td><td class="text-end">${r.shooters}</td><td class="text-end">${fmt(r.reps)}</td></tr>`;
+                <td class="text-end">${r.seconds}</td><td class="text-end">${fmt(r.damage)}</td><td class="text-end">${fmt(r.ff)}</td><td class="text-end">${r.shooters}</td><td class="text-end">${fmt(r.reps)}</td></tr>`;
         });
         el("targets").innerHTML = html + "</tbody></table>";
     }
@@ -647,7 +655,7 @@
 
     // Damage the pilot table leaves out of "Dmg out", shown beside the weapons when there is any.
     const LEFT_OUT = [
-        ["ff", "Friendly fire", "Hits on our own side: the table's FF column"],
+        ["ff", "Friendly fire", "Hits on the pilot's own side: the table's FF out column"],
         ["missile", "Missiles", "Hits on missiles in flight: the table's Dmg to missiles column"],
         ["non_ship", "Drones & structures", "Hits on drones and structures. Tick “Count damage to drones and structures” to count them"],
         ["other", "NPCs & others", "Hits on NPCs and anyone else outside the fight"],
@@ -681,7 +689,8 @@
         }
         html += weaponsTable(data.weapons);
         html += '<div class="row"><div class="col-md-6">' + list("Targets", data.targets, " HP") + '</div><div class="col-md-6">';
-        html += list("Damaged by", data.damaged_by, " HP") + list("Repped by", data.repped_by, " HP") + list("Ewar and tackle by", data.ewar_by, "×");
+        html += list("Damaged by", data.damaged_by, " HP") + list("Friendly fire from", data.ff_by, " HP");
+        html += list("Repped by", data.repped_by, " HP") + list("Ewar and tackle by", data.ewar_by, "×");
         html += "</div></div>";
         const events = await getJson(`${config.eventsUrl}?${query({ key, limit: "300" })}`);
         html += `<h6 class="mt-3">Events (${events.total})</h6>` + eventsTable(events.events);

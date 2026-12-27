@@ -59,6 +59,9 @@
         {% if not fight.is_built %}
             <div class="alert alert-warning py-1 mt-2 mb-0 small" id="build-banner">{% translate "This fight is being rebuilt with new data. The page refreshes when it's ready." %}</div>
         {% endif %}
+        {% if summary.lookups_missing_since %}
+            <div class="alert alert-warning py-1 mt-2 mb-0 small" id="lookups-banner">{% translate "EVE's API (ESI) didn't answer all our questions about this fight. Corporations, alliances, sides and kills can be missing or wrong. We ask again by ourselves." %}</div>
+        {% endif %}
         {% if fight.notes %}<div class="mt-2 small fightlog-notes">{{ fight.notes|linebreaksbr }}</div>{% endif %}
     </div>
 </div>
@@ -150,7 +153,7 @@
                 {% for link in kills %}
                     <div class="{% if link.role == 'related' %}text-body-secondary{% endif %}">
                         {{ link.killmail.time|date:"H:i:s" }} ·
-                        {% if link.victim_participant %}{{ link.victim_participant.name }}{% else %}#{{ link.killmail.victim_character_id|default:"?" }}{% endif %}
+                        {% if link.victim_name %}{{ link.victim_name }}{% else %}#{{ link.killmail.victim_character_id|default:"?" }}{% endif %}
                         · {{ link.killmail.total_value|isk }} ISK
                         {% if link.role == "related" %}<span class="badge text-bg-light">{% translate "related" %}</span>{% endif %}
                         · <a href="{{ link.killmail.zkb_url }}" target="_blank" rel="noopener">zKill</a>

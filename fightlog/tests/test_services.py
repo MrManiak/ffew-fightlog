@@ -567,6 +567,49 @@ class ResolveTest(TestCase):
         self.assertEqual(fake.calls, calls)
         self.assertEqual(resolve.resolve_names([]), {})
 
+    def test_a_pilot_first_seen_on_a_killmail_gets_his_corporation_when_it_is_needed(self):
+        with FakeEsi().patched() as fake:
+            resolve.resolve_character_ids([90000001])
+            self.assertIsNone(ResolvedName.objects.get(name="Pilot 001").corporation_id)
+            with mock.patch.object(resolve, "esi_affiliations", side_effect=RuntimeError("down")):
+                self.assertIsNone(resolve.resolve_names(["Pilot 001"])["Pilot 001"].corporation_id)
+            found = resolve.resolve_names(["Pilot 001"])["Pilot 001"]
+            calls = fake.calls
+            again = resolve.resolve_names(["Pilot 001"])["Pilot 001"]
+        for row in (found, again, ResolvedName.objects.get(name="Pilot 001")):
+            self.assertEqual((row.character_id, row.corporation_id, row.alliance_id), (90000001, 840323545, 99011699))
+        self.assertEqual(fake.calls, calls)
+
+    def test_only_an_outage_is_noted(self):
+        class Answer(Exception):
+            def __init__(self, status_code):
+                super().__init__(status_code)
+                self.status_code = status_code
+
+        def noted(error) -> list[str]:
+            down = mock.Mock(side_effect=error)
+            names = ("universe_ids", "universe_names", "affiliations", "corporation", "alliance", "system")
+            with mock.patch.multiple(resolve, **{f"esi_{name}": down for name in names}):
+                with resolve.noting_failures() as failed:
+                    resolve.resolve_names(["Pilot 001"])
+                    resolve.resolve_character_ids([1])
+                    resolve.corporations([1])
+                    resolve.alliances([2])
+                    resolve.solar_system(39999997)
+                resolve.corporations([3])  # nobody asks any more
+            return failed
+
+        everything = ["name", "ID", "corporation 1", "alliance 2", "system 39999997"]
+        for error in (requests.ConnectionError("down"), Answer(502), Answer(420), Answer(429)):
+            self.assertEqual(noted(error), everything, error)
+        for error in (Answer(400), Answer(404)):
+            self.assertEqual(noted(error), [], error)
+        # An old answer about a corporation or an alliance is good enough.
+        long_ago = timezone.now() - timedelta(days=60)
+        Corporation.objects.create(id=1, ticker="OLD", name="Old", fetched_at=long_ago)
+        Alliance.objects.create(id=2, ticker="OLD", name="Old", fetched_at=long_ago)
+        self.assertEqual(noted(Answer(502)), ["name", "ID", "system 39999997"])
+
     def test_failures_are_tolerated(self):
         def boom(*args, **kwargs):
             raise requests.ConnectionError("down")

@@ -706,7 +706,8 @@ class AggregateTest(TestCase):
         self.assertEqual(rows["p:us"]["hits"], 1)
         self.assertEqual(rows["p:us"]["misses"], 1)
         self.assertEqual(rows["p:us"]["hit_pct"], 50.0)
-        self.assertEqual(rows["p:us"]["ff_out"], 30)
+        self.assertEqual((rows["p:us"]["ff_out"], rows["p:us"]["ff_in"]), (30, 0))
+        self.assertEqual((rows["p:mate"]["ff_in"], rows["p:mate"]["damage_in"]), (30, 0))
         self.assertEqual(rows["p:us"]["missile_out"], 900)
         self.assertEqual(rows["p:us"]["non_ship_out"], 40)
         self.assertEqual(rows["p:mate"]["rep_out"]["shield"], 250)  # the Loki was Mate
@@ -795,6 +796,95 @@ class AggregateTest(TestCase):
         self.assertEqual(breakdown["repped_by"][0]["name"], "Mate")
         self.assertTrue(breakdown["ewar_by"])
         self.assertEqual(breakdown["damaged_by"][0]["name"], "Foe")
+
+    def test_damage_from_the_own_side_is_a_figure_of_its_own(self):
+        result = aggregate(self.store, self.participants, {1, 2}, Perspective("pilot", "p:mate"), 10)
+        # Seen from Mate it came in, seen from Us it went out. The chart has one line for both.
+        self.assertEqual([sum(result["series"][name]) for name in ("friendly_fire", "ff_out", "ff_in")], [30, 0, 30])
+        self.assertEqual(sum(result["series"]["damage_in"]), 0)
+        us = aggregate(self.store, self.participants, {1, 2}, Perspective("pilot", "p:us"), 10)
+        self.assertEqual([sum(us["series"][name]) for name in ("friendly_fire", "ff_out", "ff_in")], [30, 30, 0])
+        targets = {t["key"]: t for t in result["targets"]}
+        mate = targets["p:mate"]
+        self.assertEqual((mate["damage"], mate["ff"], mate["shooters"], mate["first_hit"]), (0, 30, 0, 103))
+        self.assertEqual((targets["p:foe"]["damage"], targets["p:foe"]["ff"]), (500, 0))
+        self.assertEqual([t["key"] for t in result["targets"]], ["p:foe", "p:us", "p:mate"])
+        breakdown = pilot_breakdown(self.store, self.participants, {1, 2}, "p:mate")
+        self.assertEqual((breakdown["damaged_by"], breakdown["ff_by"]), ([], [{"name": "Us", "value": 30}]))
+        self.assertEqual(pilot_breakdown(self.store, self.participants, {1, 2}, "p:us")["ff_by"], [])
+
+
+class TargetsTest(TestCase):
+    """When a target's row begins and ends, and what it counts."""
+
+    HITS = (110, 150)
+
+    def setUp(self):
+        actors = [{"key": key, "kind": "pilot"} for key in ("p:us", "p:mate", "p:foe")]
+        rows = [(t, Kind.DAMAGE, "p:us", "p:foe", "Gun", 100, 0, 1) for t in self.HITS]
+        rows += [(t, Kind.REP_ARMOR, "p:mate", "p:foe", "Rep", 1, 0, 1) for t in (105, 110, 130, 150, 160, 300)]
+        rows += [(t, Kind.DAMAGE, "p:foe", "p:us", "Gun", 10, 0, 1) for t in (100, 400)]
+        self.store = fight_store(sorted(rows, key=lambda row: row[0]), actors)
+        self.participants = {
+            "p:us": {"name": "Us", "kind": "pilot", "side": 10},
+            "p:mate": {"name": "Mate", "kind": "pilot", "side": 20},
+            "p:foe": {"name": "Foe", "kind": "pilot", "side": 20},
+        }
+
+    def foe(self, *kills: tuple[int, str], window=None) -> tuple:
+        """The row of the target after these kills: (first hit, end, died, reps)."""
+        lost = [{"victim_key": "p:foe", "time": when, "role": role} for when, role in kills]
+        result = aggregate(self.store, self.participants, {1}, Perspective("side", "10"), 10, kills=lost, window=window)
+        row = next(t for t in result["targets"] if t["key"] == "p:foe")
+        self.assertEqual(row["seconds"], row["end"] - row["first_hit"])
+        return row["first_hit"], row["end"], row["died"], row["reps"]
+
+    def test_a_survivor_gets_reps_until_the_last_hit(self):
+        self.assertEqual(self.foe(), (110, 150, False, 3))
+
+    def test_a_loss_ends_the_row(self):
+        self.assertEqual(self.foe((155, "core")), (110, 155, True, 3))
+        self.assertEqual(self.foe((200, "core")), (110, 200, True, 4))
+        # The first one after the first hit counts, whatever the order.
+        self.assertEqual(self.foe((390, "core"), (200, "core"), (50, "core")), (110, 200, True, 4))
+
+    def test_a_loss_from_before_the_first_hit_is_another_ship(self):
+        self.assertEqual(self.foe((107, "core")), (110, 150, False, 3))
+        # But the clocks of the players and of the server differ a little.
+        self.assertEqual(self.foe((108, "core")), (110, 110, True, 1))
+
+    def test_a_related_loss_after_the_fight_does_not_count(self):
+        self.assertEqual(self.foe((1120, "related")), (110, 150, False, 3))
+        self.assertEqual(self.foe((390, "related")), (110, 390, True, 5))
+        # A core kill is part of the fight, also just after the last line of the logs.
+        self.assertEqual(self.foe((410, "core")), (110, 410, True, 5))
+
+    def test_a_loss_outside_the_selected_window_does_not_count(self):
+        self.assertEqual(self.foe((200, "core"), window=(100, 160)), (110, 150, False, 3))
+        self.assertEqual(self.foe((155, "core"), window=(100, 160)), (110, 155, True, 3))
+        self.assertEqual(self.foe((155, "core"), window=(120, 152)), (150, 150, False, 1))
+
+    def test_hits_by_the_own_side_set_the_times_of_those_nobody_else_hit(self):
+        self.participants["p:us"]["side"] = 20  # one of their own
+        self.assertEqual(self.foe((155, "core")), (110, 155, True, 3))
+        self.participants["p:us"]["side"] = 10
+        self.participants["p:mate"]["side"] = 10
+        for t in (102, 170):
+            self.store.append(
+                t=t,
+                kind=int(Kind.DAMAGE),
+                src=self.store.actor_id({"key": "p:foe2", "kind": "pilot"}),
+                tgt=self.store.actor_id({"key": "p:foe", "kind": "pilot"}),
+                module=0,
+                amount=7,
+                quality=3,
+                flags=0,
+                line_no=t,
+                log_id=1,
+                dup_group=-1,
+            )
+        self.participants["p:foe2"] = {"name": "Foe 2", "kind": "pilot", "side": 20}
+        self.assertEqual(self.foe(), (110, 150, False, 3))
 
 
 def _traced() -> bool:
