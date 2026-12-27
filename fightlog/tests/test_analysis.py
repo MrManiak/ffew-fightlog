@@ -9,13 +9,22 @@ from unittest import TestCase
 from fightlog.analysis.aggregate import Perspective, aggregate, drilldown, pilot_breakdown
 from fightlog.analysis.attribution import ShipOnlyActor, attribute, parse_ship_only_key
 from fightlog.analysis.dedupe import MAX_SWAPS, _pair_up, assign_dup_groups
-from fightlog.analysis.engagements import build_store, is_pvp, pilot_keys, split_engagements
+from fightlog.analysis.engagements import (
+    build_store,
+    engagements_for_log,
+    is_pvp,
+    name_misses,
+    pilot_keys,
+    pvp_rows,
+    split_engagements,
+    trim,
+)
 from fightlog.analysis.hulls import HullTimeline
 from fightlog.analysis.identity import FRIENDLY_ACT, HOSTILE_ACT, actor_dict, actor_key, display_name, polarity
 from fightlog.analysis.offsets import estimate_offsets, pair_offset
 from fightlog.analysis.sides import KillmailEvidence, Party, collect_interactions, guess_sides
 from fightlog.analysis.store import FIGHT_COLUMNS, BlobTooLarge, EventStore
-from fightlog.parser import Actor, ActorKind, Event, Flag, Kind, Quality
+from fightlog.parser import Actor, ActorKind, Event, Flag, Kind, ParsedLog, Quality
 
 LISTENER = Actor(ActorKind.LISTENER, name="Me", raw="you")
 
@@ -75,6 +84,33 @@ class StoreTest(TestCase):
         for copy in (store, EventStore.decode(store.encode()), store.slice(0, 1)):
             self.assertEqual(copy.actor_id({"key": "p:A"}), first)
             self.assertEqual(copy.actors[copy.column("src")[0]]["raw"], "Loki")
+
+    def test_picked_rows_know_only_their_own_actors_and_modules(self):
+        store = EventStore(FIGHT_COLUMNS, meta={"hulls": [["p:A", "Loki", 1, 2]]})
+        a, b, c = (store.actor_id({"key": f"p:{name}", "raw": name}) for name in "ABC")
+        other_b = store.labelled_actor_id({"key": "p:B"}, "Loki")
+        for t, src, tgt, module in ((1, a, b, "Gun"), (2, c, other_b, "Scram"), (3, b, c, None)):
+            store.append(t=t, src=src, tgt=tgt, module=store.module_id(module), log_id=t * 10)
+        part = store.pick([1, 2])
+        self.assertEqual([actor["raw"] for actor in part.actors], ["B", "C", "Loki"])
+        self.assertEqual((part.modules, part.meta), (["Scram"], {}))
+
+        def read(rows):
+            return [
+                (
+                    row["t"],
+                    rows.actors[row["src"]],
+                    rows.actors[row["tgt"]],
+                    rows.module_name(row["module"]),
+                    row["log_id"],
+                )
+                for row in (dict(zip(rows.names, values)) for values in rows.rows())
+            ]
+
+        self.assertEqual(read(EventStore.decode(part.encode())), read(store)[1:])
+        self.assertEqual(part.actor_id({"key": "p:B"}), 0)
+        self.assertEqual(len(store.pick([])), 0)
+        self.assertEqual(len(store.actors), 4)
 
     def test_blob_limit(self):
         store = EventStore()
@@ -143,6 +179,99 @@ class EngagementTest(TestCase):
         self.assertIn(["p:A", "Loki", 1, 9], store.meta["hulls"])
 
 
+class OpenMissTest(TestCase):
+    """Misses on a name that the log itself can't place: it may be a pilot, or an NPC the catalog doesn't know."""
+
+    STRANGER = Actor(ActorKind.UNKNOWN, name="Stranger", raw="Stranger")
+
+    def miss(self, t, other=STRANGER, incoming=False):
+        ends = (other, LISTENER) if incoming else (LISTENER, other)
+        return ev(t, Kind.MISS, *ends, amount=0)
+
+    def engagements(self, events, min_events=5, **kwargs):
+        parsed = ParsedLog("Me", None, sorted(events, key=lambda e: e.t))
+        return engagements_for_log(parsed, 1, 300, min_events, **kwargs)
+
+    def times(self, stores):
+        return [list(store.column("t")) for store in stores]
+
+    def names(self, store):
+        """(time, source, target) of each row, by key."""
+        ends = zip(store.column("t"), store.column("src"), store.column("tgt"))
+        return [(t, store.actors[src]["key"], store.actors[tgt]["key"]) for t, src, tgt in ends]
+
+    def test_they_come_along_with_the_engagement_around_them(self):
+        hits = [ev(t) for t in (100, 110, 120, 130, 140)]
+        misses = [self.miss(t, incoming=t % 2) for t in (50, 99, 100, 115, 121, 140, 141, 200)]
+        (store,) = self.engagements(hits + misses)
+        self.assertEqual(list(store.column("t")), [100, 100, 110, 115, 120, 121, 130, 140, 140])
+        self.assertEqual(len(pvp_rows(store)), 5)
+        self.assertEqual(pilot_keys(store), ["p:Enemy", "p:Me"])
+
+    def test_they_make_no_engagement(self):
+        misses = [self.miss(t) for t in range(100, 120)]
+        self.assertFalse(any(is_pvp(e) for e in misses))
+        self.assertEqual(self.engagements(misses), [])
+        self.assertEqual(self.engagements(misses + [ev(t) for t in (100, 105, 110, 119)]), [])
+
+    def test_they_bridge_no_gap(self):
+        hits = [ev(t) for start in (0, 500) for t in range(start, start + 5)]
+        stores = self.engagements(hits + [self.miss(t) for t in range(2, 503, 100)])
+        self.assertEqual(self.times(stores), [[0, 1, 2, 2, 3, 4], [500, 501, 502, 502, 503, 504]])
+
+    def test_they_do_not_bring_back_what_is_left_next_to_a_purged_fight(self):
+        """Three hits after it are too few, however many misses are among them."""
+        hits = [ev(t) for t in (*range(100, 110), 150, 155, 160)]
+        misses = [self.miss(t) for t in (104, *range(150, 160))]
+        purged = {"skip_ranges": [[100, 109]], "seen_until": 109}
+        self.assertEqual(self.engagements(hits + misses, **purged), [])
+        kept = self.engagements(hits + misses, min_events=3, **purged)
+        self.assertEqual([times[0] for times in self.times(kept)], [150])
+        self.assertEqual([len(pvp_rows(store)) for store in kept], [3])
+
+    def test_a_slice_starts_and_ends_with_pvp(self):
+        (store,) = self.engagements([*map(ev, range(100, 110)), self.miss(103), self.miss(107)])
+        self.assertEqual(list(trim(store.slice(0, 5)).column("t")), [100, 101, 102, 103, 103])
+        only_misses_left = store.slice(4, 5)
+        self.assertEqual(len(pvp_rows(only_misses_left)), 0)
+        self.assertEqual(len(trim(only_misses_left)), 0)
+        between = build_store([self.miss(1), ev(2), self.miss(3), ev(4), self.miss(5)], 1, "Me")
+        self.assertEqual(list(trim(between).column("t")), [2, 3, 4])
+
+    def test_the_pilot_of_that_name_gets_them(self):
+        ours = build_store([ev(1), self.miss(2), self.miss(3, incoming=True), ev(4)], 1, "Me")
+        theirs = build_store([ev(1, tgt=pilot("Stranger", corp="SLY", ship="Loki"))], 2, "Friend")
+        for stores in ([ours, theirs], [theirs, ours]):
+            named = name_misses(stores)[stores.index(ours)]
+            self.assertEqual(
+                self.names(named),
+                [(1, "p:Me", "p:Enemy"), (2, "p:Me", "p:Stranger"), (3, "p:Stranger", "p:Me"), (4, "p:Me", "p:Enemy")],
+            )
+        # The stored engagement stays as it is: the other log can go again.
+        self.assertEqual(self.names(ours)[1], (2, "p:Me", "u:Stranger"))
+
+    def test_nobody_else_gets_them_and_they_leave_nothing_behind(self):
+        ours = build_store([ev(1), self.miss(2), self.miss(3, incoming=True), ev(4)], 1, "Me")
+        rat = Actor(ActorKind.NPC, name="Stranger", raw="Stranger")
+        theirs = build_store([ev(1, tgt=pilot("stranger")), ev(2, src=rat, tgt=LISTENER)], 2, "Friend")
+        named, other = name_misses([ours, theirs])
+        self.assertEqual(self.names(named), [(1, "p:Me", "p:Enemy"), (4, "p:Me", "p:Enemy")])
+        self.assertEqual([actor["key"] for actor in named.actors], ["p:Me", "p:Enemy"])
+        self.assertEqual(self.names(other), self.names(theirs))
+
+    def test_somebody_who_only_watched_is_not_in_the_fight_for_such_a_miss(self):
+        friend, enemy = pilot("Friend"), pilot("Enemy")
+        seen = [ev(t, Kind.SCRAM, enemy, friend, flags=Flag.OBSERVED) for t in (1, 3)]
+        (named,) = name_misses([build_store([seen[0], self.miss(2), seen[1]], 1, "Me")])
+        self.assertEqual(sorted(actor["key"] for actor in named.actors), ["p:Enemy", "p:Friend"])
+        self.assertEqual(self.names(named), [(1, "p:Enemy", "p:Friend"), (3, "p:Enemy", "p:Friend")])
+
+    def test_a_pilot_of_the_other_half_of_a_split_fight_is_not_in_this_one(self):
+        store = build_store([ev(1), self.miss(2), ev(3), ev(4, tgt=pilot("Stranger"))], 1, "Me")
+        (named,) = name_misses([store.slice(0, 3)])
+        self.assertEqual(self.names(named), [(1, "p:Me", "p:Enemy"), (3, "p:Me", "p:Enemy")])
+
+
 class OffsetsTest(TestCase):
     def test_pair_offset(self):
         a = [(t, ("sig", t % 7)) for t in range(100, 160)]
@@ -208,9 +337,9 @@ class DedupeTest(TestCase):
             for src, tgt in zip(store.column("src"), store.column("tgt"))
         ]
 
-    def tackle(self, *rows, hulls=(), overrides=None):
+    def tackle(self, *rows, hulls=(), overrides=None, names=None):
         """rows: (t, src key, tgt key, log id). Returns the store and each row's dup group."""
-        names = {1: "p:A", 2: "p:B", 3: "p:C"}
+        names = names or {1: "p:A", 2: "p:B", 3: "p:C"}
         kinds = {"s": "ship_only", "st": "structure", "p": "pilot"}
         actors = []
         for key in {key for row in rows for key in row[1:3]}:
@@ -290,6 +419,46 @@ class DedupeTest(TestCase):
                 timeline.add(key, ship, 0, 500, "peer_log")
             assign_dup_groups(store, {1: "p:A", 2: "p:B"}, timeline, 2)
             self.assertEqual(list(store.column("dup_group")), [0, 0] if matched else [-1, -1], (kind, hulls))
+
+    def reps(self, *rows, listeners, hulls=()):
+        """rows: (t, src key, tgt key, log id), all of one amount. Returns each row's dup group."""
+        loki = {"kind": "ship_only", "ship": "Loki", "raw": "Loki"}
+        actors = [
+            {"key": key, "kind": "pilot"} if key.startswith("p:") else {"key": key, **loki}
+            for key in {key for row in rows for key in row[1:3]}
+        ]
+        store = fight_store(
+            [(t, Kind.REP_SHIELD, src, tgt, "Booster", 250, 0, log_id) for t, src, tgt, log_id in rows], actors
+        )
+        timeline = HullTimeline()
+        for key in hulls:
+            timeline.add(key, "Loki", 0, 1000, "peer_log")
+        assign_dup_groups(store, listeners, timeline, 2)
+        return list(store.column("dup_group"))
+
+    def test_every_session_of_a_pilot_is_searched(self):
+        """A relogged: logs 1 and 3. B's log 2 shows a rep from each session, by name or as "boosted by Loki"."""
+        for listeners in ({1: "p:A", 2: "p:B", 3: "p:A"}, {3: "p:A", 2: "p:B", 1: "p:A"}):
+            for label in ("p:A", "s:2:friendly_act:Loki"):
+                rows = (100, "p:A", "p:B", 1), (101, label, "p:B", 2), (200, "p:A", "p:B", 3), (200, label, "p:B", 2)
+                dup = self.reps(*rows, listeners=listeners, hulls=["p:A"])
+                self.assertEqual((dup[0], dup[2]), (dup[1], dup[3]), (listeners, label))
+                self.assertEqual(sorted(dup), [0, 0, 1, 1], (listeners, label))
+
+    def test_the_nearer_rep_is_the_partner_whoevers_log_comes_first(self):
+        """A and C both fly a Loki and rep B, who sees one of the two reps."""
+        rows = (100, "p:A", "p:B", 1), (102, "p:C", "p:B", 3), (102, "s:2:friendly_act:Loki", "p:B", 2)
+        for order in ((1, 2, 3), (3, 2, 1)):
+            names = {1: "p:A", 2: "p:B", 3: "p:C"}
+            dup = self.reps(*rows, listeners={log_id: names[log_id] for log_id in order}, hulls=["p:A", "p:C"])
+            self.assertEqual(dup, [-1, 0, 0], order)
+
+    def test_two_sessions_of_a_pilot_never_show_one_event(self):
+        listeners = {2: "p:B", 4: "p:B"}
+        rows = (100, "p:B", "s:2:friendly_act:Loki", 2), (101, "s:4:friendly_act:Loki", "p:B", 4)
+        self.assertEqual(self.reps(*rows, listeners=listeners, hulls=["p:B"]), [-1, -1])
+        rows = (100, "p:F", "p:B", 2), (101, "p:F", "p:B", 4), (101, "p:F", "p:B", 3)
+        self.assertEqual(self.tackle(*rows, names={2: "p:B", 4: "p:B", 3: "p:C"})[1], [-1, 0, 0])
 
     def test_one_log_with_two_kinds_of_labels(self):
         """C switched overview profiles: one line names an end, the other shows only ships. Still two scrams."""
@@ -459,7 +628,7 @@ class AttributionTest(TestCase):
             side_of,
             {"p:me", "p:logged", "p:other", "p:enemy"},
             hulls,
-            {"p:logged": (0, 1000)},
+            {"p:logged": [(0, 1000)]},
             {"s:1:friendly_act:Pinned": "p:me"},
         )
         self.assertEqual(result["s:1:friendly_act:Loki"], ("p:other", "elimination"))
@@ -469,6 +638,18 @@ class AttributionTest(TestCase):
         self.assertEqual(parse_ship_only_key("s:3:friendly_act:Loki [x]"), (3, "friendly_act", "Loki [x]"))
         self.assertIsNone(parse_ship_only_key("p:A"))
         self.assertIsNone(parse_ship_only_key("s:bad"))
+
+    def test_a_pilot_is_ruled_out_only_while_a_session_was_logged(self):
+        hulls = HullTimeline()
+        for key in ("p:logged", "p:other"):
+            hulls.add(key, "Loki", 0, 1000, "peer_log")
+        windows = {"p:logged": [(0, 100), (300, 1000)]}
+        for times, sender in (([50, 400], "p:other"), ([50, 200], None), ([150, 200], None)):
+            actor = ShipOnlyActor("s:1:friendly_act:Loki", 1, FRIENDLY_ACT, "Loki", times, "p:me")
+            result = attribute(
+                [actor], dict.fromkeys(("p:me", "p:logged", "p:other"), 0), set(hulls.keys()), hulls, windows
+            )
+            self.assertEqual(result.get(actor.key), sender and (sender, "elimination"), times)
 
 
 class AggregateTest(TestCase):

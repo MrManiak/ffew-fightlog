@@ -10,6 +10,7 @@ from django.utils import timezone
 
 from fightlog import app_settings
 from fightlog.analysis.attribution import parse_ship_only_key
+from fightlog.analysis.engagements import cut_store, pilot_keys, pvp_rows
 from fightlog.analysis.sides import GROUP_PREFIX, make_party
 from fightlog.analysis.store import EventStore
 from fightlog.models import (
@@ -21,6 +22,7 @@ from fightlog.models import (
     FightChange,
     FightKillmail,
     FightRedirect,
+    LogExclusion,
     Participant,
     Side,
     SideOverride,
@@ -66,6 +68,13 @@ def merge_fights(fights: list[Fight], user=None) -> Fight:
         for other in fights:
             if other.pk == survivor.pk:
                 continue
+            for fight in (survivor, other):
+                # A log that has left the fight since it was excluded there may count in the one it comes from now.
+                fight.log_exclusions.exclude(log__in=fight.engagements.values("log")).delete()
+            taken = set(survivor.log_exclusions.values_list("log_id", flat=True))
+            for exclusion in other.log_exclusions.exclude(log__in=taken):
+                exclusion.fight = survivor
+                exclusion.save(update_fields=["fight"])
             Engagement.objects.filter(fight=other).update(fight=survivor)
             if other.title_is_manual and not survivor.title_is_manual:
                 survivor.title, survivor.title_is_manual = other.title, True
@@ -125,28 +134,30 @@ def split_fight(fight: Fight, at: datetime, user) -> Fight:
                 engagement.fight = new
                 engagement.save(update_fields=["fight"])
             elif engagement.end_at > at:
-                store = EventStore.decode(engagement.store)
-                times = store.column("t")
-                idx = next((i for i, t in enumerate(times) if t >= cut), len(times))
-                before, after = store.slice(0, idx), store.slice(idx, len(times))
+                before, after = cut_store(EventStore.decode(engagement.store), cut)
                 if len(after):
                     engagement.store = before.encode(app_settings.FIGHTLOG_MAX_BLOB_BYTES)
                     engagement.end_at = datetime.fromtimestamp(before.column("t")[-1], tz=dt_timezone.utc)
-                    engagement.event_count = len(before)
+                    engagement.event_count = len(pvp_rows(before))
+                    engagement.actor_keys = pilot_keys(before)
                     engagement.save()
                     Engagement.objects.create(
                         log=engagement.log,
                         fight=new,
                         start_at=datetime.fromtimestamp(after.column("t")[0], tz=dt_timezone.utc),
                         end_at=datetime.fromtimestamp(after.column("t")[-1], tz=dt_timezone.utc),
-                        event_count=len(after),
-                        actor_keys=engagement.actor_keys,
+                        event_count=len(pvp_rows(after)),
+                        actor_keys=pilot_keys(after),
                         store=after.encode(app_settings.FIGHTLOG_MAX_BLOB_BYTES),
                     )
         # Both halves start with every kill, and the rebuild of each drops those of the other.
         FightKillmail.objects.bulk_create(
             FightKillmail(fight=new, killmail_id=killmail_id, role=role)
             for killmail_id, role in fight.fight_killmails.values_list("killmail_id", "role")
+        )
+        LogExclusion.objects.bulk_create(
+            LogExclusion(fight=new, log_id=e.log_id, reason=e.reason, user_id=e.user_id, at=e.at)
+            for e in fight.log_exclusions.filter(log__in=new.engagements.values("log"))
         )
         for half in (fight, new):
             if not half.engagements.exists():  # no logs, so no time its kills could have happened in
@@ -339,19 +350,22 @@ def attribute(fight: Fight, actor_key: str, pilot_key: str, user) -> bool:
     return True
 
 
-def set_excluded(log: CombatLog, excluded: bool, reason: str, user) -> list[int]:
-    log.excluded = excluded
-    log.excluded_reason = reason[:255] if excluded else ""
-    log.excluded_by = user if excluded else None
-    log.excluded_at = timezone.now() if excluded else None
-    log.save(update_fields=["excluded", "excluded_reason", "excluded_by", "excluded_at"])
-    fight_ids = list(Fight.objects.filter(engagements__log=log).distinct().values_list("pk", flat=True))
-    for fight in Fight.objects.filter(pk__in=fight_ids):
-        action = FightChange.Action.EXCLUDE if excluded else FightChange.Action.INCLUDE
-        record_change(fight, user, action, log=log.pk, listener=log.listener_name, reason=log.excluded_reason)
-    bump_versions(fight_ids)
-    queue_rebuilds(fight_ids, countdown=1)
-    return fight_ids
+def set_excluded(fight: Fight, log: CombatLog, excluded: bool, reason: str, user) -> None:
+    """Leave a log out of this fight's numbers for everyone, or count it again. Its other fights don't change."""
+    reason = reason[:255] if excluded else ""
+    action = FightChange.Action.EXCLUDE if excluded else FightChange.Action.INCLUDE
+    with transaction.atomic():
+        if excluded:
+            LogExclusion.objects.update_or_create(
+                fight=fight, log=log, defaults={"reason": reason, "user": user, "at": timezone.now()}
+            )
+        else:
+            LogExclusion.objects.filter(fight=fight, log=log).delete()
+            # A check made without the log looked at a shorter fight: have the rebuild ask for another.
+            Fight.objects.filter(pk=fight.pk).update(zkb_coverage="")
+        record_change(fight, user, action, log=log.pk, listener=log.listener_name, reason=reason)
+        bump_versions([fight.pk])
+    queue_rebuilds([fight.pk], countdown=1)
 
 
 def can_delete_log(user, log: CombatLog) -> bool:

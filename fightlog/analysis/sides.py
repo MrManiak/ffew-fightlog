@@ -11,6 +11,9 @@ Groups with Auth-owned characters or configured allies seed the friendly side. A
 greedy signed clustering then places every other group, or leaves it Unknown. With no
 seed at all, the most active hostile group anchors side 1 and the friendly side stays empty.
 
+One of our pilots can also fly for the enemy. So a group with Auth-owned characters that fought the group with
+the most of them seeds nothing, see ``owned_seeds``. Only its owned pilots are friendly then, each on his own.
+
 A curator's moves come last. A group moved to our side is a seed like any other. A group moved to
 another side seeds nothing: who else belongs together is still guessed from the evidence as if it had
 not moved, so moving one group from side to side leaves the others where they were. Only a group that
@@ -19,7 +22,8 @@ Validated against the 2026-10-25 reference fight (review response §2.2).
 """
 
 from collections import Counter, defaultdict
-from dataclasses import dataclass, field
+from collections.abc import Callable
+from dataclasses import dataclass, field, replace
 from itertools import count
 
 from fightlog.parser import Flag
@@ -45,25 +49,34 @@ class Party:
     alliance_id: int | None = None
     alliance_ticker: str | None = None
     aa_owned: bool = False
+    has_log: bool = False
+    alone: bool = False  # the corporation is listed as an ally, and no part of its alliance's group
 
     @property
     def names(self) -> list[str]:
         """Everything the party's group can be called. The first is the group; the others are what it was called
         while ESI hadn't told us its IDs yet, or can be called once the corporation is in another alliance."""
         parts = (("a", self.alliance_id), ("at", self.alliance_ticker), ("c", self.corp_id), ("ct", self.corp_ticker))
+        parts = parts[2:] if self.alone else parts
         return [f"{kind}:{value}" for kind, value in parts if value] or [f"i:{self.key}"]
 
     @property
     def group(self) -> str:
         return self.names[0]
 
+    @property
+    def home(self) -> str:
+        """The group a registered pilot brings along: the alliance, also when the corporation stands on its own."""
+        return replace(self, alone=False).group
 
-def make_party(key, corp_id, corp_ticker, alliance_id, alliance_ticker, friendly_groups, aa_owned=False) -> Party:
+
+def make_party(
+    key, corp_id, corp_ticker, alliance_id, alliance_ticker, friendly_groups, aa_owned=False, has_log=False
+) -> Party:
     """A corporation listed as an ally stands on its own: with its alliance it would get the alliance's side,
     or make the whole alliance friendly."""
-    if f"c:{corp_id}" in friendly_groups:
-        alliance_id = alliance_ticker = None
-    return Party(key, corp_id, corp_ticker, alliance_id, alliance_ticker, aa_owned)
+    alone = f"c:{corp_id}" in friendly_groups
+    return Party(key, corp_id, corp_ticker, alliance_id, alliance_ticker, aa_owned, has_log, alone)
 
 
 def move_for(party: Party, moves) -> str | None:
@@ -94,11 +107,13 @@ class KillmailEvidence:
 
 @dataclass
 class SideResult:
-    group_of: dict[str, str]  # party key → group
+    group_of: dict[str, str]  # party key → group; a pilot who is ``apart`` is his own
     side_of_group: dict[str, int]  # group → side index (0 = friendly)
     confidence: dict[str, float]
     hints: dict[str, str]
     friendly_groups: set[str] = field(default_factory=set)
+    # Owned pilots who are friendly while their group is not → that group, whose side they fought on.
+    apart: dict[str, str] = field(default_factory=dict)
 
     def side_of(self, key: str) -> int | None:
         group = self.group_of.get(key)
@@ -129,6 +144,36 @@ def collect_interactions(store, parties: set[str]) -> tuple[Counter, Counter, Co
         elif kind in FRIENDLY_KINDS:
             friendly[(src_key, tgt_key)] += 1
     return hostile, friendly, aoe
+
+
+def owned_seeds(
+    parties: dict[str, Party], listed: set[str], pins: dict[str, int | None], hostile: Callable, friendly: Callable
+) -> set[str]:
+    """The groups that registered pilots bring to our side. ``hostile`` and ``friendly`` give the evidence between two.
+
+    We are the group with the most registered pilots, and of several such groups the one where more of them uploaded
+    a log. If that doesn't tell either, all of these are ours: a wrong guess would make our own side hostile.
+    Any other group comes along, the closest one first, unless it and we, or those before it, did each other more harm
+    than good. Another group that a curator listed or moved is where he wants it, and says nothing about the rest.
+    """
+    owned = [party for party in parties.values() if party.aa_owned]
+    pilots, logs = Counter(party.home for party in owned), Counter(party.home for party in owned if party.has_log)
+    rank = {home: (pilots[home], logs[home]) for home in pilots}
+    top = max((rank[home] for home in rank if home not in pins), default=None)
+    seeds = {home for home in rank if home not in pins and rank[home] == top}
+    ours = seeds | {party.group for party in owned if party.home in seeds}
+    ours -= set(pins)
+    waiting = {home for home in rank if home not in seeds | listed and pins.get(home) is None}
+    while waiting:
+        against = {home: sum(hostile(home, group) for group in ours) for home in waiting}
+        beside = {home: sum(friendly(home, group) for group in ours) for home in waiting}
+        order = {home: (beside[home] - against[home], rank[home]) for home in waiting}
+        closest = {home for home in waiting if order[home] == max(order.values())}
+        joined = {home for home in closest if against[home] < MIN_EVIDENCE or against[home] <= beside[home]}
+        seeds |= joined
+        ours |= joined - set(pins)
+        waiting -= closest
+    return seeds
 
 
 def _number_sides(
@@ -212,7 +257,7 @@ def guess_sides(
         g = groups(a, b)
         if g:
             friendly[pair(*g)] += FRIENDLY_PER_FLEET
-    log_hostile = dict(hostile)
+    log_hostile, log_friendly = dict(hostile), dict(friendly)
     coattack: dict[tuple[str, str], float] = defaultdict(float)
     for km in killmails:
         kept = [(group_of[k], share) for k, share, suspect in km.attackers if not suspect and k in group_of]
@@ -234,13 +279,22 @@ def guess_sides(
     all_groups = set(group_of.values())
     pins = pinned_groups(parties, pinned or {})
     away = {g: side for g, side in pins.items() if side not in (None, FRIENDLY)}
-    seeds = {g for key, g in group_of.items() if parties[key].aa_owned} | (friendly_groups & all_groups)
-    seeds |= {g for g, side in pins.items() if side == FRIENDLY}
-    side_of: dict[str, int] = {g: FRIENDLY for g in seeds - set(away)}
-    fixed = set(side_of) | set(away)
 
     def w(table, a, b):
         return table.get(pair(a, b), 0.0)
+
+    # Two of our groups can have shot each other. That doesn't undo the kills they made together, as it did above.
+    seeds = owned_seeds(
+        parties,
+        friendly_groups,
+        pins,
+        lambda a, b: w(hostile, a, b),
+        lambda a, b: w(log_friendly, a, b) + w(coattack, a, b),
+    )
+    seeds = (seeds | friendly_groups) & all_groups
+    seeds |= {g for g, side in pins.items() if side == FRIENDLY}
+    side_of: dict[str, int] = {g: FRIENDLY for g in seeds - set(away)}
+    fixed = set(side_of) | set(away)
 
     totals = Counter()
     for (a, b), v in list(hostile.items()) + list(friendly.items()):
@@ -324,6 +378,15 @@ def guess_sides(
     placed = [g for g in unsettled if g in away]
     settle([g for g in unsettled if g not in pins and any(w(friendly, g, p) or w(hostile, g, p) for p in placed)])
     confidence.update({g: 1.0 for g in fixed})
+    # An owned pilot is friendly, whatever became of the group. Only a curator can say otherwise.
+    apart = {
+        key: party.group
+        for key, party in parties.items()
+        if party.aa_owned and side_of.get(party.group) != FRIENDLY and move_for(party, pinned or {}) is None
+    }
+    for key in apart:
+        group_of[key] = f"i:{key}"
+        side_of[group_of[key]], confidence[group_of[key]] = FRIENDLY, 1.0
 
     friendly_set = {g for g, s in side_of.items() if s == FRIENDLY}
     hints: dict[str, str] = {}
@@ -332,4 +395,4 @@ def guess_sides(
         touched = any(w(hostile, g, f) or w(friendly, g, f) for f in friendly_set)
         if mutual and not touched:
             hints[g] = HINT_AOE_ONLY
-    return SideResult(group_of, side_of, confidence, hints, friendly_set)
+    return SideResult(group_of, side_of, confidence, hints, friendly_set, apart)

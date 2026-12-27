@@ -3,6 +3,7 @@
 import json
 from unittest import mock
 
+from django.core.cache import cache
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.test import RequestFactory, TestCase
 from django.urls import reverse
@@ -118,6 +119,10 @@ class PagesTest(ViewTestCase):
 
 
 class ApiTest(ViewTestCase):
+    def test_no_run_of_the_tests_sees_results_cached_by_another(self):
+        """Every run gives its fights the same IDs, which cached results are found by."""
+        self.assertEqual(len(cache.key_prefix), 32)
+
     def test_analysis(self):
         self.login(self.member)
         url = reverse("fightlog:api_analysis", args=[self.fight.pk])
@@ -197,6 +202,36 @@ class UploadApiTest(ViewTestCase):
         self.assertEqual(big.status_code, 413)
         self.assertEqual(self.client.get(reverse("fightlog:api_log", args=[999999])).status_code, 404)
 
+    def test_a_failed_log_can_be_uploaded_again(self):
+        self.login(self.owner)
+
+        def upload():
+            file = SimpleUploadedFile(fixture_filename(FIVE_LOGS[2]), fixture_bytes(FIVE_LOGS[2]))
+            with self.captureOnCommitCallbacks(execute=True), offline():
+                sent = self.client.post(reverse("fightlog:api_upload"), {"file": file}).json()
+            return sent, self.client.get(reverse("fightlog:api_log", args=[sent["log_id"]])).json()
+
+        error = RuntimeError("table fightlog_engagement is full")
+        with (
+            mock.patch("fightlog.services.ingest._store_parsed", side_effect=error),
+            self.assertLogs("extensions.fightlog", "ERROR") as logs,
+        ):
+            _, log = upload()
+        self.assertIn(str(error), "".join(logs.output))
+        self.assertEqual(log["status"], "failed")
+        self.assertIn("Upload the log again", log["message"])
+        self.assertNotIn("table", log["message"])
+        notification = self.owner.notification_set.get()
+        self.assertIn("Upload the log again", notification.message)
+        self.assertNotIn("table", notification.message)
+        sent, log = upload()
+        self.assertEqual(sent["status"], "requeued")
+        self.assertIn("back in the queue", sent["message"])
+        self.assertEqual((log["status"], log["message"]), ("parsed", ""))
+        self.assertTrue(log["fights"][0]["built"])
+        sent, _ = upload()
+        self.assertEqual((sent["status"], sent["message"]), ("duplicate", "You already uploaded this log."))
+
     def test_delete_rights(self):
         log = CombatLog.objects.filter(listener_name="Pilot 006").first()
         self.login(self.member)
@@ -253,9 +288,9 @@ class CurationViewTest(ViewTestCase):
     def test_logs_split_merge_move(self):
         log = CombatLog.objects.filter(listener_name="Pilot 006").first()
         self.edit("exclude", {"log": log.pk, "reason": "bad"})
-        log.refresh_from_db()
-        self.assertTrue(log.excluded)
+        self.assertEqual(self.fight.log_exclusions.get().log, log)
         self.edit("include", {"log": log.pk})
+        self.assertFalse(self.fight.log_exclusions.exists())
         self.edit("split", {"at": "not a time"})
         mid = self.fight.start_at + (self.fight.end_at - self.fight.start_at) / 2
         self.edit("split", {"at": mid.strftime("%Y-%m-%d %H:%M:%S")})

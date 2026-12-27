@@ -2,6 +2,7 @@
 
 # Every setting in base.py can be overloaded by redefining it here.
 import os
+from uuid import uuid4
 
 from .base import *
 
@@ -48,6 +49,9 @@ STORAGES["staticfiles"]["BACKEND"] = "django.contrib.staticfiles.storage.StaticF
 # Alliance Auth needs Redis at startup. Locally: docker run -d -p 6379:6379 redis:8
 REDIS_URL = os.environ.get("FIGHTLOG_TEST_REDIS_URL", "redis://127.0.0.1:6379")
 CACHES["default"]["LOCATION"] = f"{REDIS_URL}/1"
+# Each run starts with an empty cache. The fights of every run have the same IDs, so results that an earlier run left
+# behind would hide a broken calculation.
+CACHES["default"]["KEY_PREFIX"] = uuid4().hex
 BROKER_URL = f"{REDIS_URL}/0"
 
 # Tasks run inline (AA's settings use Celery's old-style names, so this one does too).

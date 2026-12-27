@@ -2,6 +2,10 @@
 
 Two logs that saw the same interaction (A's "to B" and B's "from A") tell us how far
 apart their clocks are. Offsets are solved relative to the best-connected log.
+
+The logs of a pilot who relogged count as one here. They come from the same PC, and a short session
+may share too few events to tell its clock. Compared with each other they would only seem to have some
+in common: one rep cycle looks like the next.
 """
 
 from bisect import bisect_left, bisect_right
@@ -46,14 +50,15 @@ def estimate_offsets(store, listener_keys: dict[int, str], search: int) -> tuple
     by_log: dict[int, list] = defaultdict(list)
     t_col, kind_col, src_col, tgt_col = (store.column(c) for c in ("t", "kind", "src", "tgt"))
     amount_col, module_col, log_col = store.column("amount"), store.column("module"), store.column("log_id")
-    key_to_log = {key: log_id for log_id, key in listener_keys.items()}
+    first_log: dict[str, int] = {}
+    clock_of = {log_id: first_log.setdefault(key, log_id) for log_id, key in sorted(listener_keys.items())}
     for i in range(len(store)):
         src_key = actors[src_col[i]]["key"]
         tgt_key = actors[tgt_col[i]]["key"]
-        if src_key in key_to_log and tgt_key in key_to_log and src_key != tgt_key:
+        if src_key in first_log and tgt_key in first_log and src_key != tgt_key:
             sig = (src_key, tgt_key, kind_col[i], amount_col[i], module_col[i])
-            by_log[log_col[i]].append((t_col[i], sig))
-    logs = list(listener_keys)
+            by_log[clock_of[log_col[i]]].append((t_col[i], sig))
+    logs = list(dict.fromkeys(clock_of[log_id] for log_id in listener_keys))
     edges: dict[tuple[int, int], tuple[int, int]] = {}
     for i, a in enumerate(logs):
         for b in logs[i + 1 :]:
@@ -62,7 +67,7 @@ def estimate_offsets(store, listener_keys: dict[int, str], search: int) -> tuple
                 edges[(a, b)] = (delta, matches)
     offsets = {log_id: 0 for log_id in logs}
     if not edges:
-        return offsets, {}
+        return dict.fromkeys(listener_keys, 0), {}
     weight = Counter()
     for (a, b), (_, matches) in edges.items():
         weight[a] += matches
@@ -82,4 +87,4 @@ def estimate_offsets(store, listener_keys: dict[int, str], search: int) -> tuple
                 seen.add(b)
                 queue.append(b)
     evidence = {f"{a}-{b}": {"delta": d, "matches": m} for (a, b), (d, m) in edges.items()}
-    return offsets, evidence
+    return {log_id: offsets[clock_of[log_id]] for log_id in listener_keys}, evidence

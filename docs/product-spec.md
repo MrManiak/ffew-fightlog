@@ -128,7 +128,7 @@ This section was checked against about 16,000 local logs (2022–2026), five log
   - are in English
 
   Empty character-select files are skipped. The server decides what counts as PvP.
-- **Per-file results:** *joined fight X*, *created new fight*, *no PvP found*, *rejected: listener not your character*, or *duplicate (credited to you too)*.
+- **Per-file results:** *joined fight X*, *created new fight*, *no PvP found*, *rejected: listener not your character*, or *duplicate (credited to you too)*. A duplicate of a log whose processing failed or never finished is queued again, and says so.
 - **Duplicates:**
   - An identical file is stored once, and the second uploader is credited too.
   - A longer copy of the same session replaces the shorter one.
@@ -173,6 +173,7 @@ This section was checked against about 16,000 local logs (2022–2026), five log
 - **Groups:** pilots are grouped by alliance (looked up through EVE's API), otherwise by corporation. A corporation listed as an ally is a group of its own, even when it is in an alliance.
 - **Starting points:**
   - Characters registered in this Auth, and allies configured by curators, are friendly.
+  - Registered characters bring their alliance along, unless it fought us. Then only the registered character is friendly, and the alliance is placed by who shot whom. "Us" is the alliance or corporation with the most registered characters in the fight, or with the most uploaders among them if several have equally many.
   - Logs from characters nobody in the Auth owns don't count as a starting point.
 
 **Results:**
@@ -226,7 +227,7 @@ This section was checked against about 16,000 local logs (2022–2026), five log
 - **Per-pilot drill-down:** that pilot's own timeline, targets, weapons, who repped them and who ewar'd them.
 - **Log panel:** every contributing log with its listener, uploaders, time range, event counts, parse warnings, and estimated clock offset (flagged when large). A log whose overview label can't be read says so, here and on *My logs*, with a link to the help page.
   - Any viewer can toggle logs on or off. This is a local view filter and changes nothing for other people.
-  - Curators and contributors can mark a log *excluded* for everyone, with a reason. Viewers can still re-include it locally.
+  - Curators and contributors can mark a log *excluded* for everyone, with a reason. This counts in that fight only, not in others the log is in. Viewers can still re-include it locally.
   - All numbers, charts and tables recalculate from the active log set.
 
 ### 5. Browse & search
@@ -327,7 +328,7 @@ The fight of 2026-10-25 in J-space system 31001176 is the reference. Five of its
    - Kmcpilot's Sabre, lost at 20:14:34 in J-space system 31002133, appears as a related kill. The 20:06:46 Omen Navy Issue loss does not belong to the fight.
    - Luigi mon-de-sound's capsule appears as a friendly-fire loss.
 4. **Upload rights.** A log for a character you don't own is rejected without `upload_any_log` and accepted with it. That log never makes its listener's side friendly.
-5. **Log toggles.** Toggling a log off as a viewer changes the numbers for you only. Excluding it as a curator changes them for everyone, and the history records it.
+5. **Log toggles.** Toggling a log off as a viewer changes the numbers for you only. Excluding it as a curator changes them for everyone, also in the header, the fight list and Discord posts, and the history records it. Another fight with the same log doesn't change.
 6. **Search.** Searching by an enemy corp ticker, an enemy alliance ticker (-PS-) or a ship type finds the fight.
 7. **Merging and deleting:**
    - Merging two fights where one has notes keeps the notes, and the absorbed fight's link redirects.

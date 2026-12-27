@@ -18,7 +18,7 @@ from fightlog.services.analysis import clear_lru
 from fightlog.services.rebuild import rebuild_fight
 
 from .test_parser import HEADER, NEUT
-from .utils import ALL_PERMS, FIVE_LOGS, fleet_owner, ingest_fixture, make_user, offline
+from .utils import ALL_PERMS, FIVE_LOGS, FakeEsi, fleet_owner, ingest_fixture, make_user, offline
 
 START = int(datetime(2026, 10, 25, 20, 0, tzinfo=dt_timezone.utc).timestamp())
 NAMED, SHIP = "Basilisk [Pilot]", "Basilisk"  # what a pilot's overview label shows of others
@@ -38,7 +38,7 @@ class Pilot:
 @dataclass(eq=False)
 class Act:
     at: int
-    kind: str  # hit, rep, neut, scram
+    kind: str  # hit, miss, rep, neut, scram
     src: Pilot
     tgt: Pilot
     amount: int = 0
@@ -56,6 +56,11 @@ class Act:
         other = who(self.tgt if viewer is self.src else self.src)
         if self.kind == "hit":
             text = f"{self.amount} {'to' if viewer is self.src else 'from'} {other} - {GUN} - Hits"
+        elif self.kind == "miss":  # the only line that shows nothing but the name
+            ends = (
+                f"Your group of {GUN} misses {self.tgt.name}" if viewer is self.src else f"{self.src.name} misses you"
+            )
+            text = f"{ends} completely - {GUN}"
         elif self.kind == "rep":
             way = "to" if viewer is self.src else "by"
             text = f"{self.amount} remote shield boosted {way} {other} - {BOOSTER}"
@@ -70,10 +75,17 @@ class Act:
         return f"[ {when:%Y.%m.%d %H:%M:%S} ] (combat) {text}\n"
 
 
-def gamelog(viewer: Pilot, acts: list[Act]) -> tuple[str, bytes]:
-    lines = [line for act in sorted(acts, key=lambda act: act.at) if (line := act.line(viewer))]
-    text = HEADER.replace("Pilot Listener", viewer.name) + "".join(lines)
-    return f"20261025_195145_{viewer.character_id}.txt", text.encode("utf-8")
+def gamelog(viewer: Pilot, acts: list[Act], login: int | None = None, logout: int = 2**31) -> tuple[str, bytes]:
+    """The log of one session. ``login`` and ``logout``: seconds into the fight; by default it covers all of it."""
+    header = HEADER.replace("Pilot Listener", viewer.name)
+    session = datetime(2026, 10, 25, 19, 51, 45, tzinfo=dt_timezone.utc)
+    if login is not None:
+        acts = [act for act in acts if act.at >= login]
+        before, session = session, datetime.fromtimestamp(START + login + viewer.clock, tz=dt_timezone.utc)
+        header = header.replace(f"{before:%Y.%m.%d %H:%M:%S}", f"{session:%Y.%m.%d %H:%M:%S}")
+    acts = sorted((act for act in acts if act.at < logout), key=lambda act: act.at)
+    text = header + "".join(line for act in acts if (line := act.line(viewer)))
+    return f"{session:%Y%m%d_%H%M%S}_{viewer.character_id}.txt", text.encode("utf-8")
 
 
 class MatchingTestCase(TestCase):
@@ -106,14 +118,16 @@ class MatchingTestCase(TestCase):
                     shots.append(Act(k * 40 + i + 1, "hit", foe, pilot, 50 + 7 * i + j))
         return shots
 
-    def fight(self, acts: list[Act], *uploaders: Pilot) -> Fight:
-        """The fight after ``uploaders`` uploaded their logs, in that order."""
+    def fight(self, acts: list[Act], *uploaders: Pilot | tuple) -> Fight:
+        """The fight after ``uploaders`` uploaded their logs, in that order. A tuple is one session: (pilot, login,
+        logout), see ``gamelog``."""
         Fight.objects.all().delete()
         CombatLog.objects.all().delete()
         self.logs = {}
         with offline():
-            for pilot in uploaders:
-                result = ingest.accept_upload(self.user, *gamelog(pilot, acts))
+            for uploader in uploaders:
+                pilot, *session = uploader if isinstance(uploader, tuple) else (uploader,)
+                result = ingest.accept_upload(self.user, *gamelog(pilot, acts, *session))
                 self.assertTrue(result.ok, result.message)
                 ingest.process_log(result.log)
                 self.logs[pilot.name] = result.log.pk
@@ -290,6 +304,20 @@ class ShipOnlyLabelTest(MatchingTestCase):
         bravos = self.events(fight, key="p:Bravo", kinds="rep_shield")
         self.assertEqual(sum(r["amount"] for r in bravos), 5100)
 
+    def test_a_registered_enemy_was_repped_by_his_own_side(self):
+        """He is friendly because he is registered here, but his logi is not Bravo, our only pilot in that hull."""
+        make_user("spy", [(95000099, "Pyro")])
+        self.foe.character_id, self.foe.label, self.bravo.character_id = 95000099, SHIP, None
+        logi = Pilot("Hotel", "Basilisk", corp="PSQD")
+        acts = self.skirmish(self.bravo, self.cedar, self.delta, foes=(self.foe, logi))
+        acts += [Act(3 + k * 9, "rep", logi, self.foe, 500) for k in range(10)]
+        acts += [Act(4 + k * 9, "rep", Pilot("India", "Loki", corp="PSQD"), self.foe, 40) for k in range(10)]
+        fight = self.fight(acts, self.cedar, self.delta, self.foe)
+        self.assertEqual(
+            {p.name for p in fight.participants.filter(side__order=1)}, {"Hotel", "Unknown Basilisk", "Unknown Loki"}
+        )
+        self.assertEqual(self.table(fight, "rep_out"), {"Hotel": 5000, "Unknown Loki": 400})
+
     def test_named_reps_are_evidence_for_the_sides(self):
         """An ally whom only the reps tie to us: his side does not depend on whose log comes first."""
         ally = Pilot("Hotel", "Basilisk", 95000009, corp="YAGAS")
@@ -299,6 +327,71 @@ class ShipOnlyLabelTest(MatchingTestCase):
                 fight = self.fight(acts, *order)
                 self.assertEqual(fight.participants.get(name="Hotel").side.order, 0)
                 self.assertEqual(self.table(fight, "rep_out"), {"Hotel": 13600})
+
+
+class RelogTest(MatchingTestCase):
+    """A pilot who logs in again during a fight has a log of each session."""
+
+    FIELDS = ("damage_out", "damage_in", "rep_out", "rep_in", "neut_out", "neut_in", "tackle_out", "tackle_in")
+
+    def orders(self, pilot: Pilot, cut: int, *others: Pilot):
+        """Upload orders of a pilot's two sessions among the logs of others."""
+        first, second = (pilot, None, cut), (pilot, cut)
+        return (first, second, *others), (second, first, *others), (second, *others, first), (*others, first, second)
+
+    def test_a_session_cut_in_two_counts_like_the_whole(self):
+        alpha, cedar, delta = self.alpha, self.cedar, self.delta
+        acts = self.skirmish(alpha, cedar, delta)
+        for k in range(16):
+            acts += [Act(3 + k * 7, "rep", alpha, to, 500 + i) for i, to in enumerate((cedar, delta))]
+            acts.append(Act(5 + k * 7, "rep", cedar, alpha, 90))
+            acts.append(Act(1 + k * 7, "neut", self.foe, alpha, 600))
+            acts.append(Act(2 + k * 7, "scram", self.foe, alpha, seen_by=(cedar, delta)))
+            acts.append(Act(4 + k * 7, "scram", delta, self.foe, seen_by=(alpha, cedar)))
+        for labels in product((NAMED, SHIP), repeat=2):
+            alpha.label, cedar.label = labels
+            whole = self.table(self.fight(acts, alpha, cedar, delta), *self.FIELDS)
+            self.assertEqual(whole["Alpha"], (400, 200, 16016, 1440, 0, 9600, 0, 16))
+            for cut in (30, 77):
+                for order in self.orders(alpha, cut, cedar, delta):
+                    with self.subTest(labels=labels, cut=cut, order=[getattr(o, "name", "Alpha/2") for o in order]):
+                        self.assertEqual(self.table(self.fight(acts, *order), *self.FIELDS), whole)
+
+    def test_the_next_rep_cycle_is_no_sign_of_a_clock_that_is_off(self):
+        """The sessions are seconds apart, and each cycle is like the one before: same targets, same amounts."""
+        targets = (self.cedar, self.delta, self.eagle)
+        acts = self.skirmish(self.alpha, *targets)
+        acts += [Act(3 + k * 6, "rep", self.alpha, to, 500) for k in range(20) for to in targets for _ in range(4)]
+        for order in self.orders(self.alpha, 50, *targets):
+            fight = self.fight(acts, *order)
+            self.assertEqual(self.table(fight, "rep_out"), {"Alpha": 120000})
+            self.assertEqual(set(fight.summary["offsets"].values()), {0})
+
+    def test_a_short_session_runs_on_the_same_clock(self):
+        """Four reps are too few to tell that Alpha's PC is ahead, but it is the one he used after the crash too."""
+        self.alpha.clock = 5
+        acts = self.skirmish(self.alpha, self.cedar)
+        acts += [Act(3 + k * 9, "rep", self.alpha, self.cedar, 500 + k) for k in range(12)]
+        for order in self.orders(self.alpha, 35, self.cedar):
+            fight = self.fight(acts, *order)
+            self.assertEqual(fight.summary["logs"], 3)
+            self.assertEqual(self.table(fight, "rep_out"), {"Alpha": 6066})
+
+    def test_nobody_gets_the_reps_from_between_two_sessions(self):
+        """Alpha crashed twice and uploaded his first and last log, so the reps in between can be his or Bravo's."""
+        self.bravo.character_id, self.cedar.label = None, SHIP
+        acts = self.skirmish(self.alpha, self.bravo, self.cedar)
+        acts += [Act(3 + k * 9, "rep", self.alpha, self.cedar, 500) for k in range(12)]
+        acts += [Act(k, "rep", self.alpha, self.bravo, 1) for k in (35, 95)]
+        first, last = (self.alpha, None, 40), (self.alpha, 75)
+        for order in ((first, last, self.cedar), (last, self.cedar, first)):
+            fight = self.fight(acts, *order)
+            self.assertEqual(self.table(fight, "rep_out"), {"Alpha": 4502, "Unknown Basilisk": 1500})
+        # What came after his last line was not his: that log ran until he uploaded it.
+        acts = [act for act in acts if act.kind != "rep" or not 40 <= act.at < 75]
+        acts += [Act(200 + k, "rep", self.bravo, self.cedar, 700) for k in range(5)]
+        for order in ((first, last, self.cedar), (last, self.cedar, first)):
+            self.assertEqual(self.table(self.fight(acts, *order), "rep_out"), {"Alpha": 4502, "Bravo": 3500})
 
 
 class CuratorChoiceTest(MatchingTestCase):
@@ -475,6 +568,57 @@ class TackleTest(MatchingTestCase):
     def table_of_named(self, fight: Fight) -> dict[str, int]:
         data = self.client.get(reverse("fightlog:api_analysis", args=[fight.pk])).json()
         return {row["name"]: row["tackle_in"] for row in data["pilots"] if row["kind"] == Participant.Kind.PILOT}
+
+
+class MissTest(MatchingTestCase):
+    """A log with nothing but misses on somebody doesn't tell who that is. The other logs of the fight can."""
+
+    def setUp(self):
+        super().setUp()
+        self.quick = Pilot("Quick", "Sabre", corp="PSQD")
+        # Four hits on Pyro each, and Alpha never lands one on Quick.
+        self.acts = self.skirmish(self.alpha, self.bravo)
+        self.acts += [Act(5 + k * 9, "miss", self.alpha, self.quick) for k in range(12)]
+        self.hits = [Act(20 + k, "hit", self.bravo, self.quick, 70 + k) for k in range(3)]
+
+    def test_another_log_tells_who_it_is(self):
+        for order in permutations((self.alpha, self.bravo)):
+            with self.subTest([p.name for p in order]):
+                fight = self.fight(self.acts + self.hits, *order)
+                self.assertEqual(self.table(fight, "hits", "misses", "hit_pct")["Alpha"], (4, 12, 25.0))
+                self.assertEqual(fight.participants.get(name="Quick").side.order, 1)
+                rows = self.events(fight, kinds="miss", limit=100)
+                self.assertEqual({(r["src"], r["tgt"]) for r in rows}, {("Alpha", "Quick")})
+
+    def test_an_overview_label_tells_it_too(self):
+        fight = self.fight(self.acts + [Act(30, "scram", self.quick, self.alpha)], self.alpha)
+        self.assertEqual(self.table(fight, "hits", "misses")["Alpha"], (4, 12))
+
+    def test_a_miss_in_the_logs_of_both_counts_once(self):
+        self.quick.character_id = 96000001
+        for acts in (self.acts, self.acts + self.hits):
+            for order in permutations((self.alpha, self.quick, self.bravo)):
+                with self.subTest([p.name for p in order], hits=len(acts) - len(self.acts)):
+                    more = [Act(9 + k * 20, "hit", self.quick, self.bravo, 30) for k in range(5)]
+                    fight = self.fight(acts + more, *order)
+                    shots = self.table(fight, "hits", "misses")
+                    self.assertEqual((shots["Alpha"], shots["Quick"]), ((4, 12), (5, 0)))
+
+    def test_nobody_is_made_up_for_a_name_that_no_log_knows(self):
+        asked = []
+        real = FakeEsi.universe_ids
+
+        def universe_ids(esi, names):
+            asked.extend(names)
+            return real(esi, names)
+
+        with mock.patch.object(FakeEsi, "universe_ids", universe_ids):
+            fight = self.fight(self.acts, self.alpha, self.bravo)
+        self.assertIn("Pyro", asked)
+        self.assertNotIn("Quick", asked)
+        self.assertEqual(set(fight.participants.values_list("name", flat=True)), {"Alpha", "Bravo", "Pyro"})
+        self.assertEqual(self.table(fight, "misses"), {})
+        self.assertEqual(self.events(fight, kinds="miss"), [])
 
 
 class RandomFightsTest(MatchingTestCase):

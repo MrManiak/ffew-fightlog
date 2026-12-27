@@ -5,6 +5,7 @@ Pure Python: the parser uses it without Django.
 
 import gzip
 import json
+from copy import copy
 from dataclasses import dataclass
 from functools import lru_cache
 from importlib import resources
@@ -104,6 +105,16 @@ class Catalog:
             self._systems[system_id] = info
             self._systems_by_name[name.lower()] = info
         self._prefix_cache: dict[str, tuple] = {}
+
+    def with_ships(self, names: set[str]) -> "Catalog":
+        """This catalog plus ships that are newer. They have no type ID."""
+        if not names:
+            return self
+        ships = {name: [TypeInfo(0, name, 0, "", CAT_SHIP, True)] for name in names}
+        lowered = {name.lower(): infos for name, infos in ships.items()}
+        extended = copy(self)
+        vars(extended).update(_by_name=self._by_name | ships, _by_lower=self._by_lower | lowered, _prefix_cache={})
+        return extended
 
     @property
     def type_count(self) -> int:

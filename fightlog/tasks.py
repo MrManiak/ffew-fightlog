@@ -5,6 +5,8 @@ from datetime import timedelta
 import requests
 from celery import shared_task
 
+from django.db import InterfaceError, OperationalError, close_old_connections
+from django.db.models import F
 from django.utils import timezone
 
 from allianceauth.notifications import notify
@@ -20,6 +22,10 @@ logger = get_extension_logger(__name__)
 
 RECHECKS = (timedelta(hours=1), timedelta(hours=6), timedelta(hours=24))
 JUST_CHECKED = timedelta(minutes=10)  # a recheck this soon after a check has nothing new to find
+PASSING_ERRORS = (LockBusy, OperationalError, InterfaceError)  # the same work can succeed a little later
+# Seconds to wait after a passing error, once per retry. Together longer than a worker that crashed
+# while it assigned a log to its fights holds up the others (300 s).
+RETRY_DELAYS = (30, 120, 300)
 
 
 def _notify_uploaders(log: CombatLog, title: str, message: str, level: str = "danger") -> None:
@@ -27,43 +33,39 @@ def _notify_uploaders(log: CombatLog, title: str, message: str, level: str = "da
         notify(upload.user, title, message, level)
 
 
-@shared_task(base=QueueOnce, once={"keys": ["log_id"], "graceful": True})
-def process_log(log_id: int) -> None:
+@shared_task(bind=True, base=QueueOnce, once={"keys": ["log_id"], "graceful": True}, max_retries=len(RETRY_DELAYS))
+def process_log(self, log_id: int) -> None:
     from fightlog.services import ingest
     from fightlog.services.fights import queue_rebuilds
 
-    log = CombatLog.objects.filter(pk=log_id).first()
-    if log is None:
-        return
     try:
+        log = CombatLog.objects.filter(pk=log_id).first()
+        if log is None:
+            return
         affected = retry_conflicts(ingest.process_log, log)
     except Exception as ex:  # noqa: BLE001 - report every failure to the uploader
+        retries = self.request.retries
+        if isinstance(ex, PASSING_ERRORS) and retries < len(RETRY_DELAYS):
+            # The log stays "parsing", and celery-once keeps further runs for it out until the last one ends.
+            raise self.retry(countdown=RETRY_DELAYS[retries], exc=ex)
         logger.exception("Processing log %s failed", log_id)
-        CombatLog.objects.filter(pk=log_id).update(status=CombatLog.Status.FAILED, status_message=str(ex)[:255])
-        _notify_uploaders(log, "Fight log processing failed", f"{log.listener_name}: {ex}")
+        close_old_connections()  # the error may have been the loss of this one
+        log = ingest.mark_failed(log_id)
+        if log:
+            _notify_uploaders(log, "Fight log processing failed", f"{log.listener_name}: {log.status_message}")
         return
     if log.status in (CombatLog.Status.REJECTED, CombatLog.Status.FAILED):
         _notify_uploaders(log, "Fight log rejected", f"{log.listener_name}: {log.status_message}")
     queue_rebuilds(affected)
 
 
-@shared_task(
-    bind=True,
-    base=QueueOnce,
-    once={"keys": ["fight_id"], "graceful": True, "unlock_before_run": True},
-    max_retries=None,
-)
-def rebuild_fight(self, fight_id: int) -> None:
-    """Rebuild one fight. Uploads that land during a run queue exactly one follow-up."""
+def _rebuild(fight_id: int) -> None:
     from fightlog.services import zkb
     from fightlog.services.fights import bump_versions, queue_rebuilds
     from fightlog.services.rebuild import rebuild_fight as do_rebuild
 
-    try:
-        with cache_lock(f"rebuild-{fight_id}", timeout=900, blocking=False):
-            fight = retry_conflicts(do_rebuild, fight_id)
-    except LockBusy as ex:
-        raise self.retry(countdown=10) from ex
+    with cache_lock(f"rebuild-{fight_id}", timeout=900, blocking=False):
+        fight = retry_conflicts(do_rebuild, fight_id)
     if fight is None:
         return
     # This fight's new kills or new window can make a kill its own that another fight has had so far.
@@ -72,6 +74,28 @@ def rebuild_fight(self, fight_id: int) -> None:
     queue_rebuilds(outdated, countdown=2)
     if not zkb.is_covered(fight):
         queue_check(fight)
+
+
+@shared_task(
+    bind=True,
+    base=QueueOnce,
+    once={"keys": ["fight_id"], "graceful": True, "unlock_before_run": True},
+    max_retries=None,
+)
+def rebuild_fight(self, fight_id: int, failures: int = 0) -> None:
+    """Rebuild one fight. Uploads that land during a run queue exactly one follow-up.
+
+    ``failures``: how many runs before this one ended with a passing error. Celery's own count also
+    has the waits for the lock, of which there can be any number.
+    """
+    try:
+        _rebuild(fight_id)
+    except LockBusy as ex:  # this fight is being rebuilt
+        raise self.retry(countdown=10) from ex
+    except PASSING_ERRORS as ex:
+        if failures >= len(RETRY_DELAYS):
+            raise  # the daily task has another go
+        raise self.retry(args=[fight_id, failures + 1], countdown=RETRY_DELAYS[failures], exc=ex)
 
 
 def queue_check(fight: Fight) -> None:
@@ -112,10 +136,28 @@ def _seconds_until(timestamp: float) -> int:
     return max(1, int(timestamp - timezone.now().timestamp()) + 1)
 
 
-@shared_task(bind=True, base=QueueOnce, once={"keys": ["fight_id", "recheck"], "graceful": True}, max_retries=5)
-def link_zkill(self, fight_id: int, recheck: int = 0) -> None:
+def _next_try(ex: Exception) -> int | None:
+    """How many seconds after this error zKillboard is worth asking again. None when asking again won't help."""
     from fightlog.services import zkb
 
+    if isinstance(ex, LockBusy):  # this fight is being checked, or too many others wait for zKillboard
+        return 60
+    if isinstance(ex, zkb.ZkbRateLimited):
+        return _seconds_until(ex.retry_at)
+    return 300 if isinstance(ex, requests.RequestException) else None
+
+
+def _queue_recheck(fight: Fight, recheck: int) -> None:
+    """Queue the first recheck after this one that is still ahead."""
+    now = timezone.now()
+    for step, delay in enumerate(RECHECKS[recheck:], start=recheck + 1):
+        if fight.end_at + delay > now:
+            link_zkill.apply_async(args=[fight.pk, step], eta=fight.end_at + delay, priority=6)
+            break
+
+
+@shared_task(bind=True, base=QueueOnce, once={"keys": ["fight_id", "recheck"], "graceful": True}, max_retries=5)
+def link_zkill(self, fight_id: int, recheck: int = 0) -> None:
     if not app_settings.FIGHTLOG_ZKB_ENABLED:
         return
     fight = Fight.objects.filter(pk=fight_id).first()
@@ -123,17 +165,13 @@ def link_zkill(self, fight_id: int, recheck: int = 0) -> None:
         return  # restoring a deleted fight queues this check again
     try:
         _check_kills(fight, recheck)
-    except LockBusy as ex:  # this fight is being checked, or too many others wait for zKillboard
-        raise self.retry(countdown=60, exc=ex)
-    except zkb.ZkbRateLimited as ex:
-        raise self.retry(countdown=_seconds_until(ex.retry_at))
-    except requests.RequestException as ex:
-        raise self.retry(countdown=300, exc=ex)
-    now = timezone.now()
-    for step, delay in enumerate(RECHECKS[recheck:], start=recheck + 1):
-        if fight.end_at + delay > now:
-            link_zkill.apply_async(args=[fight_id, step], eta=fight.end_at + delay, priority=6)
-            break
+    except Exception as ex:
+        wait = _next_try(ex)
+        if wait and self.request.retries < self.max_retries:
+            raise self.retry(countdown=wait, exc=ex)
+        _queue_recheck(fight, recheck)  # zKillboard may be back by then
+        raise
+    _queue_recheck(fight, recheck)
 
 
 @shared_task(base=QueueOnce, once={"graceful": True, "unlock_before_run": True}, acks_late=True)
@@ -210,12 +248,31 @@ def reparse_all() -> int:
     return count
 
 
+def _queue_left_behind() -> None:
+    """Queue what a task that failed or got lost with its worker has left undone.
+
+    Whatever still has its task in the queue is not queued twice. After an outage this can be a lot,
+    so every other task goes first.
+    """
+    from fightlog.services.fights import queue_rebuilds
+    from fightlog.services.ingest import stuck_logs
+
+    for log_id in stuck_logs().values_list("pk", flat=True):
+        process_log.apply_async(args=[log_id], priority=8)
+    behind = Fight.objects.filter(built_version__lt=F("data_version"))
+    # No countdown: a worker takes a task that waits for its time out of the queue, and then its priority is gone.
+    queue_rebuilds(behind.values_list("pk", flat=True), countdown=0, priority=8)
+    link_old_fights.apply_async(priority=8)  # checks that failed too often, or whose turn was lost
+
+
 @shared_task(base=QueueOnce)
 def purge_expired_logs() -> int:
-    """Daily: delete no-PvP logs past their retention, and deleted fights past theirs. Returns logs deleted."""
+    """Daily: delete no-PvP logs past their retention, and deleted fights past theirs. Returns logs deleted.
+
+    Also has another go at everything that was left undone.
+    """
     from fightlog.services.deletion import purge_expired_fights
 
-    # Takes up checks that failed too often, or whose turn was lost.
-    link_old_fights.apply_async(priority=8)
+    _queue_left_behind()
     _, per_model = CombatLog.objects.filter(status=CombatLog.Status.NO_PVP, purge_after__lt=timezone.now()).delete()
     return per_model.get("fightlog.CombatLog", 0) + purge_expired_fights().logs_deleted

@@ -105,6 +105,20 @@ class EventStore:
             out.data[name] = self.data[name][start:end]
         return out
 
+    def pick(self, rows) -> "EventStore":
+        """These rows (a sequence of indexes) as a store that knows only their own actors and modules, and no meta."""
+        data = {name: array(code, (self.data[name][i] for i in rows)) for name, code in self.columns}
+        tables = []
+        for names, table in ((("src", "tgt"), self.actors), (("module",), self.modules)):
+            used = sorted({i for name in names for i in data[name]} - {-1})
+            place = {-1: -1, **{old: new for new, old in enumerate(used)}}
+            for name in names:
+                data[name] = array(data[name].typecode, (place[i] for i in data[name]))
+            tables.append([table[i] for i in used])
+        out = EventStore(self.columns, *tables)
+        out.data = data
+        return out
+
     # (de)serialization
 
     def encode(self, max_bytes: int | None = None) -> bytes:

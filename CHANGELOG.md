@@ -4,6 +4,46 @@ All notable changes to this project are documented here. The format follows [Kee
 
 Entries say when the **parser** changed. After upgrading to such a version, run `python manage.py fightlog_reparse` (see [install.md](docs/install.md#upgrading)).
 
+## [Unreleased]
+
+The parser changed (version 3). After upgrading, run `python manage.py fightlog_reparse`, which also rebuilds the fights. This version has two database migrations. On Docker, run them before you start the new version, in the order given in [install.md](docs/install.md#upgrading).
+
+Numbers of existing fights can change with the re-parse, because most of the fixes below take effect then.
+
+### Changed
+
+- **Excluding a log for everyone counts only in the fight where you do it.** It used to remove the log from every other fight it was in too, also from fights you may not edit. Logs that are excluded today stay excluded in all their fights. Merging fights keeps their exclusions, and so do both halves of a split.
+- Fights can no longer be deleted in the Django admin, which left their logs behind without a fight. Use the fight's page or the fight list.
+- The daily `purge_expired_logs` task now also picks up what a crash or an outage left undone: logs that never finished parsing, and fights that were still *being rebuilt*. The beat entry stays as it is.
+- `fightlog_reparse --sync` and `fightlog_rebuild --sync` carry on when a log or fight fails, name it, and end with an error. Before, they stopped at the first one, and `fightlog_reparse` left the fights it had already touched unbuilt.
+
+### Fixed
+
+- **Excluded logs**
+  - The number of logs, pilots per side, uploads and start and end time in the header, the fight list and Discord posts still included excluded logs. They no longer have a say in who is on which side either. Their pilots stay listed.
+  - *Exclude for everyone* gave a server error when the log had two stretches in the fight.
+- **Editing fights**
+  - After a split, both halves counted and listed the pilots who were only in the other half, and a search for such a pilot found both.
+  - A title or system set while the fight was being rebuilt or checked on zKillboard was replaced by the automatic one.
+- **Reading logs**
+  - Shots that missed a pilot whom the shooter never hit were not counted, so the hit % was too high. They count now if any log of the fight shows who that pilot is.
+  - A miss no longer counts as a sighting of the ship the pilot was last seen in. Pilots were shown in a pod or a new ship before they were in it.
+  - Shot wrecks and containers were listed as pilots, and shooting them could even make a fight.
+  - Reps, cap, neuts, jams and tackle by pilots in ships newer than the bundled type catalog were lost. They now count when the log shows who the pilot is, and the log gets a warning for each ship type that is missing from the catalog.
+- **Uploading and processing**
+  - A log that failed, or never finished processing, stayed that way: uploading it again only answered *You already uploaded this log.* It now goes back into the queue.
+  - When the database was away for a moment, or the server was very busy, a log was marked as failed, or a fight kept saying that it is being rebuilt. Both are now tried again for several minutes.
+  - A failed log shows a plain message instead of a technical one. The details are in the server log.
+  - Deleting a log in the Django admin left its fights unchanged, with that log's pilots and numbers. They are now rebuilt, and the deletion is in their history.
+- **Sides**
+  - One registered pilot in an enemy alliance made that whole alliance friendly. Now only that pilot is friendly, and the alliance is placed by who shot whom. Alliances that fought beside us still come along with their registered pilots.
+- **Who did what**
+  - When a pilot logged in again during a fight and uploaded both logs, part of what they did was counted twice.
+  - Reps and ewar from the time between a pilot's two logs could be credited to somebody else, as if the pilot's log had covered that time.
+- **Kills**
+  - One friendly pilot in an enemy alliance brought that alliance's kills in other systems into the fight, and could even give it the wrong system. This changes new checks only: fights that were already checked keep their kills.
+  - After about 25 minutes of zKillboard trouble, a fight's later kill checks were cancelled, so kills could be missing.
+
 ## [0.3.0] - 2026-12-27
 
 Fights can be deleted and restored, damage to missiles has its own figure, and sides, kills and who did what are worked out more reliably. Type catalog from SDE build 3857798, which adds ships such as the Oracle Navy Issue.

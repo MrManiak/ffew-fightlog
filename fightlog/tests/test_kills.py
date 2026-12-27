@@ -387,6 +387,27 @@ class RecheckTest(KillsTestCase):
             evening.run()
         self.assertEqual(self.kills(fight), {1, 2})
 
+    def test_a_check_that_gives_up_leaves_the_later_ones(self):
+        """Whatever ends it: zKillboard being down or limiting us, too many other checks, or an odd killmail."""
+        soon = at("20:25").timestamp() + 7200
+        for error in (requests.ConnectionError("down"), zkb.ZkbRateLimited(soon), LockBusy("zkb"), KeyError("odd")):
+            with self.subTest(error=error), Evening(self, at("20:25"), self.killmails).active() as evening:
+                Fight.objects.all().delete()
+                CombatLog.objects.all().delete()
+                self.upload(evening, 1)
+                with mock.patch.object(zkb, "zkb_get", side_effect=error), self.assertRaises(type(error)):
+                    evening.run()
+                fight = Fight.objects.get()
+                tries = 1 if isinstance(error, KeyError) else 6
+                self.assertEqual(len(evening.checks(fight)), tries)
+                self.assertEqual(len(evening.queue), 1)
+                evening.run()
+                later = ["25 21:19", "26 02:19", "26 20:19"]
+                if isinstance(error, zkb.ZkbRateLimited):
+                    later = later[1:]  # it ended after the first one was due
+                self.assertEqual(evening.checks(fight)[tries:], later)
+                self.assertEqual(self.kills(fight), {1})
+
     def test_an_old_fight_gets_the_kills_among_pilots_only_seen_on_other_kills(self):
         self.killmails += [killmail(2, "20:19:40", 2, 1, 50), killmail(3, "20:19:50", 51, 50)]
         with Evening(self, at("22:30", day=28), self.killmails).active() as evening:

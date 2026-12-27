@@ -1,6 +1,8 @@
-from django.core.management.base import BaseCommand
+from django.core.management.base import BaseCommand, CommandError
 
 from fightlog.models import Fight
+
+from ._sync import run_each
 
 
 class Command(BaseCommand):
@@ -17,9 +19,10 @@ class Command(BaseCommand):
         ids = options["fight_ids"] or list(Fight.objects.values_list("pk", flat=True))
         bump_versions(ids)
         if options["sync"]:
-            for fight_id in ids:
-                rebuild_fight(fight_id)
-            self.stdout.write(self.style.SUCCESS(f"Rebuilt {len(ids)} fights."))
+            failed = run_each(self, "Fight", ids, rebuild_fight)
+            self.stdout.write(self.style.SUCCESS(f"Rebuilt {len(ids) - failed} fights."))
+            if failed:
+                raise CommandError(f"{failed} of {len(ids)} fights failed. The daily task will try them again.")
             return
         queue_rebuilds(ids, countdown=1)
         self.stdout.write(self.style.SUCCESS(f"Queued {len(ids)} rebuilds."))

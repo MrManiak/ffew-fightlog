@@ -104,9 +104,9 @@ class General(models.Model):
 
 | Model | Key fields | Notes |
 |---|---|---|
-| `CombatLog` | `listener_character_id`, `listener_name`, `session_started_at`, `first_event_at`, `last_event_at`, `sha256` (unique), `raw_gz` Binary, `status` (pending/parsing/parsed/no_pvp/failed/rejected), `purge_after` (no_pvp only), `parser_version`, `warnings` JSON (unknown line shapes, and events with an unreadable label, with counts), `context` JSON (fleet, system, reship, clone-jump, kill-notice and w-space events with times), `label_template` JSON (the learned overview-label format, §4.3), `clock_offset` (seconds, estimated), `excluded`, `excluded_reason`, `excluded_by`, `excluded_at`, `purged_ranges` JSON (time ranges of purged fights, §4.5) | Unique on `(listener_character_id, session_started_at)`. A longer copy of the same session replaces the stored one (§4.1). |
+| `CombatLog` | `listener_character_id`, `listener_name`, `session_started_at`, `first_event_at`, `last_event_at`, `sha256` (unique), `raw_gz` Binary, `status` (pending/parsing/parsed/no_pvp/failed/rejected), `purge_after` (no_pvp only), `parser_version`, `warnings` JSON (unknown line shapes, and events with an unreadable label or a ship type the catalog doesn't know, with counts), `context` JSON (fleet, system, reship, clone-jump, kill-notice and w-space events with times), `label_template` JSON (the learned overview-label format, §4.3), `clock_offset` (seconds, estimated), `purged_ranges` JSON (time ranges of purged fights, §4.5) | Unique on `(listener_character_id, session_started_at)`. A longer copy of the same session replaces the stored one (§4.1). |
 | `CombatLogUpload` | `log` FK, `user` FK (`on_delete=SET(get_sentinel_user)`), `uploaded_at`, `original_filename` | The first row is the uploader of record. An identical re-upload adds a row instead of being rejected, so the log shows on every uploader's *My logs*. |
-| `Engagement` | `log` FK, `fight` FK (nullable while being assigned), `start_at`, `end_at`, `event_count`, `actor_keys` JSON (pilot keys seen, used for clustering), `store` Binary (packed events, §5.1), `store_version` | The unit that moves between fights. Splitting a fight can split an engagement into two. |
+| `Engagement` | `log` FK, `fight` FK (nullable while being assigned), `start_at`, `end_at`, `event_count` (PvP events), `actor_keys` JSON (pilot keys seen in them, used for clustering), `store` Binary (packed events, §5.1), `store_version` | The unit that moves between fights. Splitting a fight can split an engagement into two. |
 | `Fight` | `title`, `title_is_manual`, `start_at`, `end_at`, `system` FK `SolarSystem` (nullable), `system_source` (manual/zkb/log/wspace_unknown), `notes`, `tags` M2M `Tag`, `is_curated` (set by the first `FightChange`), `data_version` (bumped by every ingest, deletion or edit), `built_version` (set when a rebuild finishes), `summary` JSON (for the list page and default view), `zkb_window_start`, `zkb_window_end`, `zkb_checked_at`, `zkb_coverage` (fingerprint of the logs that the last check went by; blank: not known), `deleted_at`, `deleted_by` FK, `deleted_reason`, `purge_after` (all four set only while the fight is marked as deleted, §4.5), `created_at`, `updated_at` | `built_version` is part of every analysis cache key. |
 | `FightRedirect` | `old_id` (PK), `fight` FK | Written when a merge absorbs a fight, so old links and Discord posts still resolve. |
 | `FightData` | OneToOne `fight`, `actors` JSON, `event_count`, `chunk_count` | Rebuilt by `rebuild_fight`. Read by the analysis API. |
@@ -116,6 +116,7 @@ class General(models.Model):
 | `ParticipantShip` | `participant` FK, `type_id`, `type_name`, `source` (peer_log/killmail/inferred), `first_seen`, `last_seen` | One row per hull interval (§5.2). Backs ship-type search and the "ship mix" header. |
 | `SideOverride` | `fight` FK, `participant_key`, `side` FK (null = Unknown), `user` FK | A curator's move. The key is a participant's, or `g:` and a group's (`g:a:<alliance ID>`, `g:c:<corp ID>`, `g:at:<alliance ticker>`, `g:ct:<corp ticker>`) for a whole alliance or corporation, including pilots from later uploads. A group's move is stored under all its names and those of its corporations, so it holds when a corporation changes alliance. A pilot's own move wins over the group's, but when both lead to the same side it is only undone with the group's. |
 | `AttributionOverride` | `fight` FK, `log` FK, `polarity` (friendly_act/hostile_act/observed), `raw_label`, `participant` FK, `user` FK, `at` | A curator's "this Loki was pilot X", for the label's events that no other log names. Keyed on raw log data, so it survives every rebuild. |
+| `LogExclusion` | `fight` FK, `log` FK, `reason`, `user` FK, `at` | A log that a curator or contributor excluded for everyone, unique per fight and log. It counts in that fight only (§4.4). |
 | `ResolvedName` | `name` (unique), `character_id` (nullable = not a character), `corporation_id`, `alliance_id`, `resolved_at` | ESI name→ID and affiliation cache, refreshed after 30 days. Only names taken from labels go here, never bare names (§4.3). |
 | `Corporation`, `Alliance` | `id`, `ticker`, `name`, (`alliance_id` on corporations), `fetched_at` | Ticker and name caches, refreshed after 7 days. |
 | `SolarSystem` | `id`, `name`, `security`, `constellation_id`, `region_id`, `region_name` | Filled on first use from the bundled catalog, with ESI as the fallback. Backs system and region search. |
@@ -143,18 +144,19 @@ class General(models.Model):
    - **Listener ID:** take the character ID from the filename (`YYYYMMDD_HHMMSS_<charid>.txt`). If the file was renamed, find the listener by name among the uploader's characters, and failing that resolve the name through ESI.
    - **Ownership:** `request.user.character_ownerships.filter(character__character_id=cid).exists()`, the same idiom as `allianceauth/srp/views.py`. If the user doesn't own the character, they need `upload_any_log`; otherwise the upload is rejected.
    - **Duplicates:**
-     - An identical `sha256` adds a `CombatLogUpload` row and returns the existing log.
+     - An identical `sha256` adds a `CombatLogUpload` row and returns the existing log. If processing that log failed or got stuck, this queues it again (below).
      - For the same `(listener, session_start)`, compare **raw bytes**:
        - Stored copy is a prefix of the new one: replace it. Its engagements stay until `process_log` replaces them.
-       - New copy is a prefix of the stored one: no-op. The uploader is credited.
+       - New copy is a prefix of the stored one: no-op. The uploader is credited. A failed or stuck stored copy is queued again here too.
        - Anything else is a conflict, rejected with a message.
      - An append-only file copied mid-write is always a byte prefix of the later copy, so a partial last line is not a problem.
+     - **Queued again** (`requeued`): a stored log that is `failed` goes back to `pending`, and the message says so. So does one that is still `pending` or `parsing` an hour after it was created (`ingest.stuck_logs`), whose task is probably lost. Nothing records when parsing began, so this can also match an old log that is being re-parsed right now. That does no harm: while its `process_log` is queued or running, celery-once drops a second one. `parsed`, `no_pvp` and `rejected` logs are left as they are.
    - **Save:** create a `CombatLog(status=pending)` holding the gzipped raw file, plus its `CombatLogUpload` row, then `process_log.apply_async(args=[id], priority=4)`. The response returns `{id, status}`.
 3. **Status.** The page polls `api/logs/<id>/` until the status is final, then shows one of:
    - *joined fight X*
    - *new fight*
    - *no PvP found*. The log stays hidden until `purge_after`, which is set to now + `FIGHTLOG_NO_PVP_RETENTION_DAYS` (30), so `reparse_all` can still find PvP in it after a parser upgrade.
-   - *failed (reason)*. AA has no Celery result backend, so failures also go out through `notify(user, …, level="danger")`.
+   - *failed (reason)*. AA has no Celery result backend, so failures also go out through `notify(user, …, level="danger")`. The reason is a plain sentence that says to upload the log again (`ingest.FAILED_MESSAGE`). The exception itself is only in the server log. A log that is waiting for a retry (§4.2) stays *parsing*, and nobody is notified yet.
 
 Logs are text files and can be forged. The ownership check catches honest mistakes, and the trust model assumes members aren't malicious. Every uploader is shown on the log, so each upload can be traced to the people who made it.
 
@@ -164,13 +166,13 @@ Every task uses `@shared_task` and `get_extension_logger`, passes only IDs as im
 
 | Task | Priority | Single-flight | Does |
 |---|---|---|---|
-| `process_log(log_id)` | 4 | `QueueOnce` keyed on `log_id` | Parse; save PvP engagements and the log's context events. Under a cache lock (`cache.lock("fightlog-clustering")` from django-redis), assign each engagement to a fight and bump the affected fights' `data_version`. Then `rebuild_fight.apply_async(countdown=15)` for each. |
-| `rebuild_fight(fight_id)` | 5 | `QueueOnce`, `once={"keys": ["fight_id"], "graceful": True, "unlock_before_run": True}`, plus a non-blocking per-fight `cache.lock`. If the lock is held: `self.retry(countdown=10)` | Exits at once if `built_version == data_version`. Otherwise runs §5.2–5.5, sets `built_version` to the `data_version` it started from, and schedules `link_zkill` if no finished check went by the logs the fight has now (`zkb_coverage`): after 5 s, or after 5 minutes if the last check is less than 10 minutes old, so that uploads coming one by one share a check. For a fight that ended over a day ago it queues `link_old_fights` instead, unless the last check is that recent. It also rebuilds other fights that still have a kill that is now this fight's (§6). |
-| `link_zkill(fight_id, recheck=0)` | 6 | `QueueOnce` keyed on both, plus a non-blocking per-fight `cache.lock`. If the lock is held: `self.retry(countdown=60)` | Runs §6. If links are new or changed their role, or the system changed, it bumps `data_version` and queues `rebuild_fight`. If the logs changed while it ran, it queues a rebuild too, which queues the next check. Then it queues the first of +1h, +6h and +24h after the fight's end that is still ahead, because zKill withholds killmails younger than 5 minutes and pilots post kills late. A recheck within 10 minutes of a check of the same logs asks nothing. |
+| `process_log(log_id)` | 4 | `QueueOnce` keyed on `log_id` | Parse; save PvP engagements and the log's context events. Under a cache lock (`cache.lock("fightlog-clustering")` from django-redis), assign each engagement to a fight and bump the affected fights' `data_version`. Then `rebuild_fight.apply_async(countdown=15)` for each. Passing errors are retried (below); after the last try, or any other error, the log is `failed` and its uploaders are notified. |
+| `rebuild_fight(fight_id)` | 5 | `QueueOnce`, `once={"keys": ["fight_id"], "graceful": True, "unlock_before_run": True}`, plus a non-blocking per-fight `cache.lock`. If the lock is held: `self.retry(countdown=10)` | Exits at once if `built_version == data_version`. Otherwise runs §5.2–5.5, sets `built_version` to the `data_version` it started from, and schedules `link_zkill` if no finished check went by the logs the fight has now (`zkb_coverage`): after 5 s, or after 5 minutes if the last check is less than 10 minutes old, so that uploads coming one by one share a check. For a fight that ended over a day ago it queues `link_old_fights` instead, unless the last check is that recent. It also rebuilds other fights that still have a kill that is now this fight's (§6). Passing errors are retried (below). |
+| `link_zkill(fight_id, recheck=0)` | 6 | `QueueOnce` keyed on both, plus a non-blocking per-fight `cache.lock`. If the lock is held: `self.retry(countdown=60)` | Runs §6. If links are new or changed their role, or the system changed, it bumps `data_version` and queues `rebuild_fight`. If the logs changed while it ran, it queues a rebuild too, which queues the next check. Then it queues the first of +1h, +6h and +24h after the fight's end that is still ahead, because zKill withholds killmails younger than 5 minutes and pilots post kills late. A recheck within 10 minutes of a check of the same logs asks nothing. If zKillboard can't be reached it tries again after 5 minutes, or when a 429 says, up to 5 times. A run that gives up still queues the next recheck. |
 | `link_old_fights()` | 8 | `QueueOnce`, `once={"graceful": True, "unlock_before_run": True}`, plus one non-blocking `cache.lock`. If the lock is held it queues itself again after 10 s. `acks_late`, so that a crashed worker doesn't end the chain: Redis delivers the run again after its visibility timeout (1 h) | Checks one fight that ended over a day ago and has logs no finished check went by, as `link_zkill` does, then queues itself for the next one. Fights never checked come first, then the latest. If zKillboard can't be reached it waits 5 minutes. A fight whose check fails goes behind the others, and after 5 failures it is left alone for a day. |
 | `post_fight_to_discord(post_id)` | 3 | `QueueOnce` keyed on `post_id` | Runs §7. On a 429 it retries with `eta=retry_at`. |
 | `reparse_all()` | 8 | `QueueOnce` | Triggered from the admin or `fightlog_reparse` after a parser upgrade. Re-parses every log whose `parser_version` is older than the current one, including `no_pvp` logs still within retention. |
-| `purge_expired_logs()` | 8 | `QueueOnce` | Daily. Deletes `no_pvp` logs past `purge_after`, and purges deleted fights past theirs (§4.5). Also queues `link_old_fights`, for checks that failed too often or whose turn was lost. Scheduled through `CELERYBEAT_SCHEDULE`; `install.md` gives the entry, with `apply_offset: True`. |
+| `purge_expired_logs()` | 8 | `QueueOnce` | Daily. Deletes `no_pvp` logs past `purge_after`, and purges deleted fights past theirs (§4.5). Before that, it queues at priority 8 what failed or lost tasks left behind: `process_log` for logs that got stuck (§4.1), `rebuild_fight` for fights whose `built_version` is behind `data_version`, deleted ones included, and `link_old_fights` for checks that failed too often or whose turn was lost. Scheduled through `CELERYBEAT_SCHEDULE`; `install.md` gives the entry, with `apply_offset: True`. |
 
 **Why the `rebuild_fight` settings.** By default, celery-once holds its lock from enqueue until the task *finishes*. So with default options:
 - any upload that lands during a rebuild is silently dropped
@@ -181,6 +183,13 @@ Every task uses `@shared_task` and `get_extension_logger`, passes only IDs as im
 **Why old fights share one task.** An upgrade leaves every old fight to be checked. All checks wait for the same one request per second, and a waiting check keeps its worker thread. With one task per fight they took every thread for as long as it lasted, and no other Alliance Auth task ran. `link_old_fights` uses one thread, and because it queues itself again at priority 8, everything else goes first after each fight. It never uses `self.retry()`: celery-once doesn't count retries, so any number of them could wait side by side.
 
 **Database lock conflicts.** Two tasks that write at the same moment can deadlock on MariaDB, even for different fights, because InnoDB also locks rows it only reads past. `process_log`, `rebuild_fight` and the zKillboard checks then run the lost transaction again, up to five times (`locks.retry_conflicts`, errors 1213 and 1205).
+
+**Passing errors.** When the database can't be reached, or another task holds the clustering lock for more than 30 s, `process_log` and `rebuild_fight` run again after 30 s, 2 minutes and 5 minutes (`RETRY_DELAYS`). Together that outlasts the clustering lock of a worker that crashed (300 s). Any other error ends the task at once.
+- `self.retry()` queues the next run without asking celery-once, so it is never dropped. celery-once releases the lock of `process_log` only after the last run. An upload in between therefore can't queue a second run, and the uploader is notified once.
+- `rebuild_fight` releases its lock when it starts. While it waits for a retry, an upload or edit queues a rebuild of its own and doesn't have to wait. The retry then finds the fight built and does nothing. It counts its failures in an argument, because Celery's own count also includes the waits for the per-fight lock.
+- A fight whose rebuild fails every time gets at most four runs per upload or edit, and at most four a day from `purge_expired_logs`.
+
+**`--sync`.** `fightlog_reparse --sync` and `fightlog_rebuild --sync` name each log or fight that fails and carry on with the others. `fightlog_reparse` then rebuilds every fight it touched, also after Ctrl+C. If anything failed, the command ends with an error. A log that failed stays *parsing*, so that the daily task tries it again.
 
 ### 4.3 Parser (`parser/`)
 
@@ -221,6 +230,7 @@ M1 records the exact fleet-leave lines. Until then, a fleet membership lasts unt
   2. If some labels contradict that reading (no ship type, a ticker over 5 characters, a known pilot in another field, a pilot in two corporations), try every order of the fields on all labels of the log, and use the one that removes the most contradictions. [log-formats.md](log-formats.md) has the details.
   3. Keep the usual reading for a label that doesn't fit the learned layout, and for a log where two layouts fit equally well but name different pilots.
   4. Store the result in `CombatLog.label_template`. Layouts are kept per label shape, so a log in which the player switched overview profile can hold two, as long as their shapes differ. Events whose label still names nobody are counted in `CombatLog.warnings` under `UNREADABLE_LABELS`.
+  5. A label with a ship type that the catalog doesn't know yet gives a pilot in that ship only when something else shows that there is a pilot, and where: a damage line of the same log with that pilot or that ship, the labels of known ships in the same shape, or one of the usual layouts with a ticker. NPCs and objects can be newer than the catalog too, and a wrong pilot is worse than a missing one, so any other such label is unknown. `CombatLog.warnings` counts the events of each such type under `UNKNOWN_TYPE`, whether or not the pilot was found.
 - **Template details:**
   - Drones put their own name in the pilot slot (`Acolyte II [BCAUS] [KS88] [Acolyte II] -`, `Medium Armor Maintenance Bot I [Medium Armor Maintenance Bot I]`).
   - Structures put their name there too (`Astrahus [FRT] [JN - Planet Fitness]`).
@@ -230,9 +240,10 @@ M1 records the exact fleet-leave lines. Until then, a fleet membership lasts unt
 
 **Classification** (`classify.py`), first match wins:
 1. **Labelled actors are player-owned.**
-   - In damage lines, the `(Ship)` part, looked up in the catalog, says whether it is a ship, drone, charge (a missile in flight), deployable or structure.
+   - In damage lines, the `(Ship)` part, looked up in the catalog, says whether it is a ship, drone, charge (a missile in flight), deployable or structure. A type that the catalog doesn't know is a new ship, but a wreck or container (`… Wreck`, `… Container`) is nobody: it only keeps the ticker of whoever left it. It is unknown (rule 6).
    - In other lines, the learned template gives the same fields, and a pilot slot holding a drone type means a drone.
-2. **A bare name seen labelled anywhere in the same fight** is that player.
+2. **A bare name seen labelled anywhere in the same fight** is that player. The name says nothing about the ship, so such a line is no hull sighting.
+   - The parser only knows the damage labels of its own log. A miss on a name that they don't have, and that rules 3 to 5 don't place either, is an **open miss**. It stays in the engagement (§4.4), and `name_misses` decides when the fight is rebuilt: the pilot of exactly that name in any log of the fight gets it. If there is none, it is left out of the fight, and so is the name. Without this, a pilot who misses all shots at somebody would get too high a hit %.
 3. **Incoming damage with no weapon segment** is an NPC. The corpus has 286,587 such lines, and labelled actors never lack a weapon.
 4. **A bare name that is an NPC type in the catalog** is an NPC. This catches NPC missile boats such as Gist Cherubim, whose lines do carry a weapon.
 5. **A bare name that is only a player hull, in rep, cap, neut, jam or tackle lines,** is a ship-type-only player actor. A name that is both an NPC type and a hull (e.g. "Orthrus") is ambiguous, and never counts as PvP evidence on its own.
@@ -240,13 +251,14 @@ M1 records the exact fleet-leave lines. Until then, a fleet membership lasts unt
 
 ESI name lookups are **never** used to classify bare names: "Emergent Warden", "Starving Damavik" and "Upgraded Avenger" are NPCs and also real player characters.
 
-**PvP filter.** An engagement needs at least `FIGHTLOG_MIN_PVP_EVENTS` events involving a player-owned actor or a ship-type-only player actor.
+**PvP filter.** An engagement needs at least `FIGHTLOG_MIN_PVP_EVENTS` events involving a player-owned actor or a ship-type-only player actor. An open miss is not one of them.
 
 **Formats come from the corpus first.** Milestone 1 runs `tools/corpus_scan.py` over all ~16k local logs (2022-10 onwards), combat *and* context lines. It records every line "shape" with counts in `docs/log-formats.md`, with names anonymized. Each shape gets a pattern and an anonymized fixture. Lines that match no pattern become parse warnings on the log, never crashes. `parser_version` is bumped whenever a pattern changes.
 
 ### 4.4 Engagements, clustering, merging and deletion (`analysis/engagements.py`, `services/clustering.py`, `services/curation.py`)
 
 - **Engagements.** A log's PvP events are sorted and split wherever the gap exceeds `FIGHTLOG_ENGAGEMENT_GAP_SECONDS` (300). Engagements with fewer than `FIGHTLOG_MIN_PVP_EVENTS` (5) PvP events are dropped.
+  - Open misses (§4.3, rule 2) between the first and the last PvP event of an engagement are stored with it. They are no evidence of PvP: they never start, lengthen or connect engagements, and `event_count` and `actor_keys` leave them out.
 - **Assignment.** The candidate fights for an engagement are those whose `[start, end]` overlaps it, allowing ± `FIGHTLOG_MERGE_TOLERANCE_SECONDS` (120).
   - A candidate qualifies when it shares at least one pilot key with the engagement, or when the engagement's listener appears in the fight (or the other way round).
   - No qualifying fight: create a new fight.
@@ -263,17 +275,25 @@ ESI name lookups are **never** used to classify bare names: "Emergent Warden", "
   - The title is the manual title if there is one, otherwise regenerated.
   - Notes are concatenated, with a separator naming the source fight. Tags are the union of both.
   - `FightChange`, `DiscordPost` and the side and attribution overrides move to the surviving fight. On a conflict the surviving fight's value wins, and the conflict is logged.
+  - Exclusions move too, so a log excluded in one of the fights is excluded in the merged one. Those of a log that has left the fight since are dropped.
   - A `FightRedirect` is written for the absorbed ID.
   - A manual merge needs edit rights on both fights.
-- **Splitting** a fight at timestamp T moves the engagements after T to a new fight. Engagements that span T are split in two by slicing their stores. Both fights get a `FightChange`, which makes them curated, so automatic clustering won't merge them again. The new fight gets a copy of the killmail links, and the rebuild of each half drops the other half's kills (§6).
-- **Deleting a log** is allowed for any of its uploaders, the owner of its listener character, or a curator.
+- **Splitting** a fight at timestamp T moves the engagements after T to a new fight. Engagements that span T are split in two, and each part keeps only the actors, modules and hull times of its own events. Each part still starts and ends with a PvP event, so open misses around T are dropped. The new fight gets a copy of the exclusions of its logs. Both fights get a `FightChange`, which makes them curated, so automatic clustering won't merge them again. The new fight gets a copy of the killmail links, and the rebuild of each half drops the other half's kills (§6).
+- **Excluding a log** for everyone counts in that fight only. The log's other fights don't change, and excluding it there needs edit rights there. In the fight:
+  - The log is not in the default active set (§5.5), so its events are in no total, chart or table until a viewer switches it on.
+  - The rebuild takes the start, end, system, title, pilot counts, number of logs and coverage from the other logs, and it is no evidence for sides (§5.4). Pilots on the fight's killmails are always counted.
+  - It still takes part in clock offsets and matching (§5.3), and its pilots stay listed and searchable.
+  - Linked killmails stay. Counting the log again asks for a new zKillboard check, because one made meanwhile looked at a shorter fight.
+  - When all logs are excluded, nobody is counted, and the fight keeps the times and sides it would have with all of them.
+- **Edits during a rebuild or a zKillboard check** win. Both work on a copy of the fight for a while, so their save starts by locking the fight and reading its title and system again.
+- **Deleting a log** is allowed for any of its uploaders, the owner of its listener character, or a curator. The Django admin does the same (`curation.delete_log`), for one log or several.
   - It removes the log's engagements.
   - Each affected fight gets a `delete_log` `FightChange`.
   - A fight left with no engagements is deleted if it isn't curated and has no Discord posts. Otherwise it is kept as an empty record.
 
 ### 4.5 Deleting fights (`services/deletion.py`)
 
-Added in v0.3.0. Only users with `curate_fights` can delete, restore or purge a fight.
+Added in v0.3.0. Only users with `curate_fights` can delete, restore or purge a fight. The Django admin can't: it shows the four fields below read-only and points to the fight page.
 
 - **Deleting** sets `deleted_at`, `deleted_by`, `deleted_reason` and `purge_after` (now + `FIGHTLOG_DELETED_FIGHT_RETENTION_DAYS`, 7) and writes a `delete` `FightChange`. Nothing else changes: the fight keeps its engagements, data and history.
 - **While deleted**, the fight:
@@ -336,7 +356,7 @@ Added in v0.3.0. Only users with `curate_fights` can delete, restore or purge a 
 - **Ship-type-only actors**, in order:
   1. **Peer-log match, per event (`dedupe.py`).** When another log has the same event and names the actor, that name is written into every copy of the event (§5.3). One label can stand for several pilots, so a label is never credited as a whole.
   2. **An `AttributionOverride`** names the rest of its label. It is ignored while the chosen pilot is not in the fight.
-  3. **Elimination (`attribution.py`).** The candidates are participants on the implied side flying that hull at the time. Drop any candidate whose tickers are known and match none in the label, or whose log covers all of the label's events, since it has no matching outgoing ones. A log covers the time from login to its upload. If exactly one remains, attribute the actor to them (`elimination`). An uploader whose log covers only some of the events, or whose hull nobody named, could be one of several senders: they are never credited, and nobody else is while they remain.
+  3. **Elimination (`attribution.py`).** The candidates are participants on the implied side flying that hull at the time. Drop any candidate whose tickers are known and match none in the label, or whose log covers all of the label's events, since it has no matching outgoing ones. A log covers the time from login to its upload, or only to its last event if the pilot logged in again later: what lies between two sessions is covered by neither. If exactly one remains, attribute the actor to them (`elimination`). An uploader whose log covers only some of the events, or whose hull nobody named, could be one of several senders: they are never credited, and nobody else is while they remain. A registered pilot of an enemy group (§5.4) counts as on that group's side here.
   4. **Otherwise** the actor stays as *Unknown Loki (friendly)*, keyed `s:<log>:<polarity>:<raw label>`. An actor whose events were all named is not a participant.
 
   Example: none of the five 2026-10-25 logs has an outgoing rep, so PaidProgramming, the only logged Loki, is eliminated for the reps Misterma Niak received.
@@ -345,12 +365,14 @@ Added in v0.3.0. Only users with `curate_fights` can delete, restore or purge a 
 
 - **Offsets.**
   - For each pair of logs that share events, count matches at every shift within ±`FIGHTLOG_CLOCK_OFFSET_SEARCH_SECONDS` (10). The best shift is the pair's offset.
+  - The logs of a pilot who relogged count as one. They come from the same PC, and a short session may share too few events to tell its clock.
   - Solve per-log offsets relative to the log with the most matches. Sanity-check them against killmails: no hit should be logged more than 2 s after its victim's killmail time.
   - Offsets above 2 s are flagged in the log panel.
   - Measured on the five same-PC logs: 788 of 805 matches at 0 s, the rest within ±2 s.
-- **Matching**, for everything except scrams and disrupts. After applying offsets, match events by kind, amount, module and compatible identities, within ±`FIGHTLOG_DEDUPE_TOLERANCE_SECONDS` (2), pairing them greedily in time order. A ship-type-only "Loki" is compatible with pilot A if A flew a Loki at that time.
+- **Matching**, for everything except scrams and disrupts. After applying offsets, match events by kind, amount, module and compatible identities, within ±`FIGHTLOG_DEDUPE_TOLERANCE_SECONDS` (2), pairing them greedily in time order, each with the closest candidate. A ship-type-only "Loki" is compatible with pilot A if A flew a Loki at that time.
+- **Relogs.** A pilot who logs in again has another log. Matching goes by listener, so the candidates are in all logs of that pilot, and two logs of one pilot are never copies of each other. That holds for tackle too.
 - **Tackle.** Scrams and disrupts are in the logs of both ends and of everybody who saw them, and have no amount or module to tell them by. So they are matched by who was involved, not by the label's text:
-  - A line joins an event of the same kind within the tolerance that has no line from the same log yet.
+  - A line joins an event of the same kind within the tolerance that has no line from the same listener yet.
   - Two names must be equal, a ship-type-only end must fit the pilot's hull at that time, and a listener who only watched is neither end.
   - At least one end must be known to be the same, by name or by hull. Otherwise "you to Muninn" and "Muninn to you" from two friends whose hulls nobody named would become a scram between them. Two listeners who shot the same pilot and never each other are taken for friends, whatever they flew. Smartbombs and shots at one's own corporation don't count. Neuts, nos and jams follow the same rule.
   - The best-named lines go first, so that a vague one joins an event that is already known.
@@ -372,7 +394,12 @@ Added in v0.3.0. Only users with `curate_fights` can delete, restore or purge a 
      - An attacker is **AoE-suspect** if its `weapon_type_id` equals its own `ship_type_id`, if its weapon is a smartbomb or bomb type, or if every log-observed shot from that pilot was AoE.
      - AoE-suspect attackers are dropped. In the reference fight, 201 of the 264 FFEW/YAGAS attacker entries record the hull as their weapon, against 15 of 245 enemy entries.
      - For the remaining attackers: the victim's group is hostile to each attacker's group, weighted by that attacker's damage share. Attackers of the same victim are friendly to each other, weighted by the smaller share.
-3. **Seeds:** groups containing characters owned by any Auth user (with their whole alliance, also when their corporation is listed on its own), plus `FriendlyEntity` entries and groups a curator moved to our side, go to the friendly side. A group moved to another side seeds nothing, and the others are placed as if it had not moved. Only a group that the evidence couldn't place helps to place other Unknown groups once it is moved. Listeners that no Auth user owns seed nothing. If a fight has no seed at all, the most active group with enough hostile evidence anchors side 1, the friendly side stays empty, and the title and default view use the two largest sides.
+3. **Seeds:** groups containing characters owned by any Auth user (with their whole alliance, also when their corporation is listed on its own), plus `FriendlyEntity` entries and groups a curator moved to our side, go to the friendly side.
+   - **A registered pilot in an enemy group.** The group with the most registered pilots in the fight is taken for us; if several have equally many, the one where more of them uploaded a log that isn't excluded. If that is equal too, all of these are ours, because a wrong guess would throw our own side out. The other groups with registered pilots follow, the closest one first. One is skipped if the hostile evidence between it and the groups with registered pilots seeded so far is at least 3 (`MIN_EVIDENCE`) and more than the friendly evidence. Kills made together count as friendly evidence here even if the two also shot each other.
+   - A skipped group is placed by the evidence like any other. Its registered pilots are friendly, each on their own, unless a curator moved them or the group.
+   - Groups that are listed as allies or were moved by a curator are where the curator wants them, and no other group is compared with them. The exception is a listed group that has the most registered pilots: that is us.
+
+   A group moved to another side seeds nothing, and the others are placed as if it had not moved. Only a group that the evidence couldn't place helps to place other Unknown groups once it is moved. Listeners that no Auth user owns seed nothing. If a fight has no seed at all, the most active group with enough hostile evidence anchors side 1, the friendly side stays empty, and the title and default view use the two largest sides.
 4. **Greedy signed clustering.**
    - Take groups in descending order of interaction weight.
    - Assign each one to the side with the best score (friendly weight to the side minus hostile weight to it), if that score is positive.
@@ -429,7 +456,7 @@ Outputs:
 
 ## 6. zKillboard linking (`services/zkb.py`)
 
-1. **Seed entities:** friendly alliance and corporation IDs (from Auth members and `FriendlyEntity`), plus up to `FIGHTLOG_ZKB_MAX_ENTITY_QUERIES` (8) of the most active resolved participants.
+1. **Seed entities:** friendly alliance and corporation IDs (from Auth members and `FriendlyEntity`), without those that have as many pilots elsewhere: the enemy's kills in other places would decide the system. Plus up to `FIGHTLOG_ZKB_MAX_ENTITY_QUERIES` (8) of the most active resolved participants.
 2. **Query:**
    - For fights less than 7 days old: `https://zkillboard.com/api/{entity}ID/{id}/pastSeconds/{s}/`, where `s` is the fight's age plus margin, rounded up to a multiple of 3600.
    - Older fights: `/{entity}ID/{id}/year/{Y}/month/{M}/page/{n}/`.
@@ -455,7 +482,7 @@ Outputs:
 7. **Etiquette:**
    - User-Agent: `ffew-fightlog/<ver> (+https://github.com/MrManiak/ffew-fightlog)`, plus `Accept-Encoding: gzip` and a trailing slash on every path.
    - At least `FIGHTLOG_ZKB_REQUEST_DELAY_MS` (1000) between requests across all workers, coordinated through a cache key in the style of `killtracker/core/zkb.py`.
-   - A 429 sets `retry_at` from `Retry-After`, and the task retries then.
+   - A 429 sets `retry_at` from `Retry-After`, and the task retries then. The header can hold seconds or an HTTP date. Without a readable one the wait is 10 s, and it is never more than 30 minutes, because Redis delivers a task that waits for over an hour a second time.
 
 ## 7. Discord (`services/discord.py`)
 

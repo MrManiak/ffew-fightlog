@@ -12,14 +12,14 @@ def bump_versions(fight_ids) -> None:
         Fight.objects.filter(pk__in=ids).update(data_version=F("data_version") + 1)
 
 
-def queue_rebuilds(fight_ids, countdown: int = 15) -> None:
+def queue_rebuilds(fight_ids, countdown: int = 15, priority: int = 5) -> None:
     from fightlog.tasks import rebuild_fight
 
     ids = sorted({i for i in fight_ids if i})
 
     def send():
         for fight_id in ids:
-            rebuild_fight.apply_async(args=[fight_id], countdown=countdown, priority=5)
+            rebuild_fight.apply_async(args=[fight_id], countdown=countdown, priority=priority)
 
     transaction.on_commit(send)
 

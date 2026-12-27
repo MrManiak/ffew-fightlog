@@ -49,9 +49,12 @@ Two different label styles name the other party.
 | `Advanced Heavy Assault Missile[IMBCN](Scourge Rage Heavy Assault Missile)` | charge hit by a smartbomb |
 | `DO6H-Q - Some Hive[B.CI](Keepstar)` | player structure |
 | `'Packrat' Mobile Tractor Unit[CRYBB]('Packrat' Mobile Tractor Unit)` | deployable |
+| `Pilot 7390[HHODG](Enormous Freight Container)` | container, or a wreck (`… Wreck`): nobody, although it has a ticker |
 | `Centii Plague` | NPC: a bare name |
 
 A bare name can also be a player. One corpus player appears bare in damage lines while using player smartbombs, so a bare name is a pilot when its module is a player module. Otherwise the catalog's NPC names decide (`fightlog/parser/classify.py`).
+
+Miss lines never have more than the bare name, so they don't show the ship. A pilot whom the listener only ever missed has no label in that log. Such a miss is kept, and the other logs of the fight tell whether the name is a pilot's ([technical-plan.md](technical-plan.md), §4.3).
 
 **All other lines** use the listener's *overview ship label*. It is configured per EVE account (`core_user_<id>.dat`), and an overview profile can bring its own. The fields, their order and their brackets vary. The layouts seen in the corpus, by shape (`S` ship type, `[`/`<`/`(` bracketed token, `b` bare word, `q` quoted ship name):
 
@@ -89,6 +92,13 @@ When labels still can't be read, `ParsedLog.warnings` counts their events under 
 - labels without a pilot name (`Oneiros [SLUP]`) or without a ship type (`[SLUP] Pilot Alfa`)
 - a pilot name followed by the ship type without any bracket (`Pilot Alfa Oneiros`), which looks just like the name of an NPC, such as `Guri Malakim Tornado`
 - tickers without brackets next to a name (`SLUP Pilot Alfa (Oneiros)`), which become a part of the name. This one gives no warning
+
+**Ships newer than the catalog.** A label such as `Newship [SLUP] [FFEW] [Pilot Alfa]` has a type that the bundled catalog doesn't know. `ParsedLog.warnings` counts its events per type (`Not in the type catalog: Newship`). It names a pilot when one of these shows that there is one:
+- a damage line of the same log with that pilot or that ship
+- a label of a known ship in the same shape, such as `Loki [SLUP] [FFEW] [Pilot Bravo]`
+- the shape itself, for `S[[`, `S[[[` and `S<[b`, if the type and the name are both longer than a ticker
+
+Without that it stays unknown: `Newship [Pilot Alfa]` alone looks like an object with a bracket in its name (`Some Gas (Fullerite-C60)`, `[AIR] Bowhead`). So does a label with the ship type and the pilot in one stretch of bare text (`Newship Pilot Alfa (SLUP) [FFEW]`), unless a damage line shows the ship, because nothing tells where the type ends.
 
 ## Combat lines
 

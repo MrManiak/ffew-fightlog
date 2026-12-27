@@ -1,6 +1,7 @@
 from django.conf import settings
 from django.db import models
 from django.urls import reverse
+from django.utils import timezone
 
 
 class Tag(models.Model):
@@ -215,6 +216,22 @@ class SideOverride(models.Model):
         constraints = [
             models.UniqueConstraint(fields=["fight", "participant_key"], name="fightlog_unique_side_override")
         ]
+
+
+class LogExclusion(models.Model):
+    """A log a curator left out of one fight's numbers for everyone. Other fights with the log still use it."""
+
+    fight = models.ForeignKey(Fight, on_delete=models.CASCADE, related_name="log_exclusions")
+    log = models.ForeignKey("fightlog.CombatLog", on_delete=models.CASCADE, related_name="exclusions")
+    reason = models.CharField(max_length=255, blank=True)
+    user = models.ForeignKey(
+        settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.SET_NULL, related_name="+"
+    )
+    at = models.DateTimeField(default=timezone.now)
+
+    class Meta:
+        default_permissions = ()
+        constraints = [models.UniqueConstraint(fields=["fight", "log"], name="fightlog_unique_log_exclusion")]
 
 
 class FightChange(models.Model):

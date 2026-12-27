@@ -14,6 +14,7 @@ from fightlog import app_settings
 from fightlog.analysis.aggregate import Perspective, aggregate
 from fightlog.analysis.attribution import ShipOnlyActor, attribute, parse_ship_only_key
 from fightlog.analysis.dedupe import assign_dup_groups
+from fightlog.analysis.engagements import name_misses
 from fightlog.analysis.hulls import HullTimeline
 from fightlog.analysis.identity import FRIENDLY_ACT, HOSTILE_ACT, display_name
 from fightlog.analysis.offsets import estimate_offsets
@@ -64,8 +65,8 @@ def merge_engagements(engagements, offsets: dict[int, int] | None = None):
     rows = []
     actor_info: dict[str, dict] = {}
     hull_obs = []
-    for engagement in engagements:
-        store = EventStore.decode(engagement.store)
+    stores = name_misses([EventStore.decode(engagement.store) for engagement in engagements])
+    for engagement, store in zip(engagements, stores):
         actors, modules = store.actors, store.modules
         for actor in actors:
             _merge_actor(actor_info.setdefault(actor["key"], {"key": actor["key"]}), actor)
@@ -216,6 +217,7 @@ class FightRebuilder:
     def __init__(self, fight: Fight):
         self.fight = fight
         self.catalog = load_catalog()
+        self.apart: dict[str, int | None] = {}  # friendly pilots whose group is not → the side they fought on
 
     def run(self) -> Fight | None:
         fight = self.fight
@@ -225,6 +227,11 @@ class FightRebuilder:
             return self._empty(started_version)
         logs = {e.log_id: e.log for e in engagements}
         listener_keys = {log_id: f"p:{log.listener_name}" for log_id, log in logs.items()}
+        # An excluded log only names pilots: it has no say in the numbers, the sides or how long the fight was. When
+        # all of them are excluded, nobody is counted, and the fight keeps its sides and its time.
+        active = set(logs) - set(fight.log_exclusions.values_list("log_id", flat=True))
+        used_logs = {log_id: log for log_id, log in logs.items() if log_id in active} or logs
+        uploaders = {listener_keys[log_id] for log_id in used_logs}
 
         # 1. Merge, estimate clock offsets, merge again with offsets applied.
         raw_store, _, _ = merge_engagements(engagements)
@@ -236,7 +243,8 @@ class FightRebuilder:
             if log.clock_offset != offsets.get(log_id, 0):
                 CombatLog.objects.filter(pk=log_id).update(clock_offset=offsets.get(log_id, 0))
         times = store.column("t")
-        start, end = times[0], times[-1]
+        used_rows = [i for i, log_id in enumerate(store.column("log_id")) if log_id in used_logs]
+        start, end = times[used_rows[0]], times[used_rows[-1]]
 
         # 2. Identities: labelled pilot names → ESI, killmail participants → names.
         pilot_names = {
@@ -338,14 +346,14 @@ class FightRebuilder:
                 allies,
                 aa_owned=bool(ident["character_id"])
                 and (ident["character_id"] in owned_ids or ident["character_id"] in owned_listener_ids),
+                has_log=key in uploaders,
             )
             for key, ident in identity.items()
         }
-        # Registered pilots bring their alliance along, also when their own corporation is listed.
-        allies |= {f"a:{identity[key]['alliance_id']}" for key, party in parties.items() if party.aa_owned}
-        hostile, friendly, aoe = collect_interactions(store, set(parties))
+        evidence = store if len(used_rows) == len(store) else store.pick(used_rows)
+        hostile, friendly, aoe = collect_interactions(evidence, set(parties))
         fleet_pairs = []
-        for log in logs.values():
+        for log in used_logs.values():
             session = int(log.session_started_at.timestamp()) if log.session_started_at else None
             for p_start, p_end, members in fleet_periods(log.context or [], session):
                 if p_start <= end and p_end >= start:
@@ -418,24 +426,27 @@ class FightRebuilder:
                         frozenset(filter(None, (actor_info[key].get("corp"), actor_info[key].get("alliance")))),
                     )
                 )
-        log_windows: dict[str, tuple[int, int]] = {}  # from login to the upload: what a listener's logs cover
-        for log_id, log in logs.items():
-            shift = offsets.get(log_id, 0)
-            first = int((log.session_started_at or log.first_event_at).timestamp()) - shift
-            # The client writes until the upload, also when nothing more happens to the pilot.
-            last = int(max(log.last_event_at, log.created_at).timestamp()) - shift
-            before = log_windows.get(listener_keys[log_id], (first, last))
-            log_windows[listener_keys[log_id]] = (min(first, before[0]), max(last, before[1]))
+        log_windows: dict[str, list[tuple[int, int]]] = defaultdict(list)  # what each session of a listener covers
+        for log in sorted(logs.values(), key=lambda log: log.session_started_at or log.first_event_at, reverse=True):
+            windows = log_windows[listener_keys[log.pk]]
+            # The client writes until the upload, also when nothing more happens to the pilot. A session that another
+            # one follows ended before the upload, and only its last event tells until when it surely ran.
+            last = log.last_event_at if windows else max(log.last_event_at, log.created_at)
+            span = (log.session_started_at or log.first_event_at, last)
+            windows.append(tuple(int(when.timestamp()) - offsets.get(log.pk, 0) for when in span))
         pilots = {k for k, i in actor_info.items() if i.get("kind") == ActorKind.PILOT and k in parties}
         tickers = {k: {i["corp_ticker"], i["alliance_ticker"]} - {""} for k, i in identity.items()}
-        attributions = attribute(ship_only, side_index, pilots, hulls, log_windows, attribution_overrides, tickers)
+        # A registered pilot who flew for the enemy is friendly, but it was the enemy he helped, and us he shot.
+        self.apart = {key: result.side_of_group.get(group) for key, group in result.apart.items()}
+        fought_for = {**side_index, **self.apart}
+        attributions = attribute(ship_only, fought_for, pilots, hulls, log_windows, attribution_overrides, tickers)
         for actor in ship_only:
             if actor.key in attributions:
                 side_index[actor.key] = side_index.get(attributions[actor.key][0])
             elif actor.key in overrides:
                 side_index[actor.key] = overrides[actor.key].side.order if overrides[actor.key].side else None
             else:
-                listener_side = side_index.get(actor.listener_key)
+                listener_side = fought_for.get(actor.listener_key)
                 if actor.polarity == FRIENDLY_ACT:
                     side_index[actor.key] = listener_side
                 elif actor.polarity == HOSTILE_ACT and listener_side == 0:
@@ -444,6 +455,7 @@ class FightRebuilder:
                     side_index[actor.key] = None
 
         with transaction.atomic():
+            self._take_over_edits()
             sides = self._save_sides(side_index)
             self._save_participants(
                 actor_info,
@@ -458,10 +470,12 @@ class FightRebuilder:
                 owned_ids | owned_listener_ids,
             )
             self._link_victims()
-            self._save_system_and_title(list(logs.values()), start, end, sides)
+            self._save_system_and_title(list(used_logs.values()), start, end, sides)
             self._save_store(store)
             fight.start_at, fight.end_at = _dt(start), _dt(end)
-            fight.summary = self._summary(store, logs, offsets, offset_evidence)
+            counted = {actor["key"] for actor in evidence.actors} | set(km_affiliation) if active else set()
+            listeners = {listener_keys[log_id] for log_id in active}
+            fight.summary = self._summary(store, active, counted, listeners, offsets, offset_evidence)
             fight.built_version = started_version
             fight.save(update_fields=REBUILT_FIELDS)
         return fight
@@ -477,8 +491,15 @@ class FightRebuilder:
         fight.participants.all().delete()
         fight.summary = {"empty": True}
         fight.built_version = started_version
-        fight.save(update_fields=REBUILT_FIELDS)
+        fight.save(update_fields=["summary", "built_version", "updated_at"])
         return fight
+
+    def _take_over_edits(self) -> None:
+        """Keep a title or system that was set while this ran. The next one to set either waits until this is saved."""
+        edited = Fight.objects.select_for_update().filter(pk=self.fight.pk).first()
+        if edited:
+            for name in ("title", "title_is_manual", "system", "system_source"):
+                setattr(self.fight, name, getattr(edited, name))
 
     def _save_sides(self, side_index: dict) -> dict[int, Side]:
         fight = self.fight
@@ -593,9 +614,8 @@ class FightRebuilder:
         if side is None:
             return None
         counts = Counter()
-        for alliance, corp in side.participants.filter(kind=Participant.Kind.PILOT).values_list(
-            "alliance_ticker", "corporation_ticker"
-        ):
+        pilots = side.participants.filter(kind=Participant.Kind.PILOT).exclude(key__in=self.apart)
+        for alliance, corp in pilots.values_list("alliance_ticker", "corporation_ticker"):
             label = alliance or corp
             if label:
                 counts[label] += 1
@@ -633,31 +653,34 @@ class FightRebuilder:
         data.chunk_count = len(chunks)
         data.save()
 
-    def _summary(self, store: EventStore, logs: dict, offsets: dict, offset_evidence: dict) -> dict:
+    def _summary(
+        self, store: EventStore, active: set, counted: set, listeners: set, offsets: dict, offset_evidence: dict
+    ) -> dict:
+        """``counted``: the keys of the pilots on this fight's kills or in its ``active`` logs."""
         from .analysis import participants_map
 
         fight = self.fight
         participants = participants_map(fight)
-        active = {log_id for log_id, log in logs.items() if not log.excluded}
         friendly_side = fight.sides.filter(order=0).first()
         result = aggregate(
             store, participants, active, Perspective("side", str(friendly_side.pk) if friendly_side else "0"), 30
         )
-        per_side = Counter(p.side_id for p in fight.participants.filter(kind=Participant.Kind.PILOT))
+        pilots = [p for p in fight.participants.filter(kind=Participant.Kind.PILOT) if p.key in counted]
+        per_side = Counter(p.side_id for p in pilots)
         losses = Counter()
         isk = Counter()
         for link in fight.fight_killmails.filter(role="core").select_related("killmail", "victim_participant"):
             side_id = link.victim_participant.side_id if link.victim_participant else None
             losses[side_id] += 1
             isk[side_id] += link.killmail.total_value
-        friendly_pilots = fight.participants.filter(side__order=0, kind=Participant.Kind.PILOT)
+        ours = {p.key for p in pilots if friendly_side and p.side_id == friendly_side.pk}
         return {
-            "logs": len(logs),
-            "events": len(store),
+            "logs": len(active),
+            "events": sum(log_id in active for log_id in store.column("log_id")),
             "pilots": {str(k): v for k, v in per_side.items()},
             "losses": {str(k): v for k, v in losses.items()},
             "isk_lost": {str(k): v for k, v in isk.items()},
-            "coverage": {"logged": friendly_pilots.filter(has_log=True).count(), "pilots": friendly_pilots.count()},
+            "coverage": {"logged": len(ours & listeners), "pilots": len(ours)},
             "totals": result["totals"],
             "offsets": {str(k): v for k, v in offsets.items()},
             "offset_evidence": offset_evidence,

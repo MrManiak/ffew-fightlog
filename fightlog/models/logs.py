@@ -37,12 +37,6 @@ class CombatLog(models.Model):
     context = models.JSONField(default=list, blank=True)
     label_template = models.JSONField(default=dict, blank=True)
     clock_offset = models.IntegerField(default=0)
-    excluded = models.BooleanField(default=False)
-    excluded_reason = models.CharField(max_length=255, blank=True)
-    excluded_by = models.ForeignKey(
-        settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.SET_NULL, related_name="+"
-    )
-    excluded_at = models.DateTimeField(null=True, blank=True)
     # [start, end] epoch pairs on this log's clock. Their fights were deleted for good while the
     # log stayed for another fight, so those stretches are never turned into engagements again.
     purged_ranges = models.JSONField(default=list, blank=True)

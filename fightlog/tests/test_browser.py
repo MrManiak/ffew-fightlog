@@ -642,7 +642,9 @@ class LogChoiceTest(BrowserTestCase):
 
     def set_excluded(self, log_id: int, excluded: bool):
         with OneRequestAtATime.lock:
-            CombatLog.objects.filter(pk=log_id).update(excluded=excluded)
+            self.fight.log_exclusions.filter(log=log_id).delete()
+            if excluded:
+                self.fight.log_exclusions.create(log_id=log_id)
 
     def click_and_rebuild(self, log_id: int, prompt: str | None = None) -> dict:
         """The button in the log's row; what the page shows right after it, and again after the rebuild it starts."""
@@ -714,7 +716,7 @@ class LogChoiceTest(BrowserTestCase):
         self.assertEqual(view["active"], rest)
         self.assertLess(view["damage"], before["damage"])
         self.assertEqual(view["address"], {})
-        self.assertEqual(CombatLog.objects.get(pk=log_id).excluded_reason, "bad clock")
+        self.assertEqual(self.fight.log_exclusions.get(log=log_id).reason, "bad clock")
 
         # A curator who had a look at the excluded log and then takes it back in can exclude it again.
         view = self.switch(log_id, on=True)

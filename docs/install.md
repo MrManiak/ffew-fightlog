@@ -32,7 +32,8 @@ INSTALLED_APPS += [
     "fightlog",
 ]
 
-# ffew-fightlog: delete hidden no-PvP logs and deleted fights once their retention period is over.
+# ffew-fightlog: delete hidden no-PvP logs and deleted fights once their retention period is over,
+# and finish the work of tasks that failed or got lost.
 CELERYBEAT_SCHEDULE["fightlog_purge_expired_logs"] = {
     "task": "fightlog.tasks.purge_expired_logs",
     "schedule": crontab(minute=17, hour=4),
@@ -97,7 +98,7 @@ A log for a character nobody in the Auth owns is accepted from `upload_any_log` 
 
 ## 6. Who counts as friendly
 
-Our side is seeded from characters registered in the Auth, so alliance members are friendly without any setup. Allies who aren't in the Auth can be added by a curator on *Fight Logs → Allies*, or by an admin under *Fightlog → Friendly entities*. Listing a corporation makes only that corporation friendly, not the rest of its alliance, unless one of its pilots in the fight is registered in the Auth. A fight in which none of ours took part still gets its sides split, with the friendly side left empty.
+Our side is seeded from characters registered in the Auth, so alliance members are friendly without any setup. Allies who aren't in the Auth can be added by a curator on *Fight Logs → Allies*, or by an admin under *Fightlog → Friendly entities*. Listing a corporation makes only that corporation friendly, not the rest of its alliance, unless one of its pilots in the fight is registered in the Auth. An alliance that fought you stays hostile, though: only its registered pilots are friendly then. A fight in which none of ours took part still gets its sides split, with the friendly side left empty.
 
 ## 7. Discord (optional)
 
@@ -139,6 +140,8 @@ If it was lowered, raise it under `[mysqld]` in the server config and restart th
 3. Open the fight: the timeline and per-side tables appear. A minute or two later the zKillboard kills and the system fill in, if zKillboard has the kills.
 
 If a row stays on *Queued for processing.*, the Celery worker isn't running or hasn't loaded the plugin: restart it. If it reads *Rejected: HTTP 413*, see step 4.
+
+If a row reads *Failed: Something went wrong on the server*, the reason is in Auth's `log/extensions.log`, after "Processing log … failed". The plugin tries again by itself for about 8 minutes when it can't reach the database, so a short outage shows no failure. Otherwise, fix the cause and upload the same file again.
 
 ## Settings
 
@@ -205,6 +208,10 @@ python manage.py fightlog_reparse
 
 Both queue Celery tasks unless `--sync` is given. The admin pages for fights and logs have the same actions.
 
+With `--sync` the command does the work itself. A log or fight that fails is named and doesn't stop the others, and the command then ends with an error (exit code 1).
+
+The daily `purge_expired_logs` task from step 2 also picks up what a crash or an outage left undone: logs that never finished parsing, fights that are still "being rebuilt" and missed zKillboard checks. To not wait for it, run `fightlog_reparse` for the logs or `fightlog_rebuild` for the fights.
+
 ## Uninstalling
 
 ```bash
@@ -224,5 +231,7 @@ Curators can also delete a whole fight, from its page or in bulk from the fight 
 - For `FIGHTLOG_DELETED_FIGHT_RETENTION_DAYS` a curator can restore it exactly as it was. A log uploaded for it in that time joins it and stays hidden.
 - After that, the daily `purge_expired_logs` task deletes the fight and its logs from the database. A curator can do the same earlier with *Delete for good now*. Neither can be undone.
 - A log that another fight also uses is kept. Only the deleted fight's part of it is removed, and a re-parse does not bring that part back. Its raw text stays stored until the log itself is deleted.
+
+The Django admin can delete logs, with the same effect as on *My logs*, but not fights.
 
 The purge runs once a day, so a fight can outlive its retention by up to a day. Nothing is purged if the beat entry from step 2 is missing.

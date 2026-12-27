@@ -40,11 +40,11 @@ def attribute(
     side_of: dict[str, int | None],
     pilots: set[str],
     hulls: HullTimeline,
-    log_windows: dict[str, tuple[int, int]],
+    log_windows: dict[str, list[tuple[int, int]]],
     overrides: dict[str, str] | None = None,
     tickers: dict[str, set[str]] | None = None,
 ) -> dict[str, tuple[str, str]]:
-    """Map ship-only key → (pilot key, source)."""
+    """Map ship-only key → (pilot key, source). ``log_windows``: what the log of each session of a listener covers."""
     overrides = overrides or {}
     result: dict[str, tuple[str, str]] = {}
     for actor in actors:
@@ -73,8 +73,8 @@ def attribute(
                 continue
             if not all(hulls.compatible(pilot, actor.ship, t) for t in actor.times[:: max(1, len(actor.times) // 20)]):
                 continue
-            window = log_windows.get(pilot)
-            covered = [bool(window) and window[0] <= t <= window[1] for t in actor.times]
+            windows = log_windows.get(pilot, ())
+            covered = [any(first <= t <= last for first, last in windows) for t in actor.times]
             if all(covered):
                 # This pilot uploaded a log covering the events; had they sent them,
                 # dedupe would have matched them against their own log.

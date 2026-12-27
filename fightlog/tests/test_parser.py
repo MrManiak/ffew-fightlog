@@ -12,6 +12,7 @@ from django.core.management import call_command
 from django.test import TestCase as DjangoTestCase
 from django.urls import reverse
 
+from fightlog.analysis.engagements import build_store, is_pvp
 from fightlog.catalog import LEGACY_NAMES, load_catalog
 from fightlog.models import CombatLog, Fight, Participant
 from fightlog.parser import (
@@ -25,7 +26,13 @@ from fightlog.parser import (
     parse_log,
     read_header,
 )
-from fightlog.parser.labels import LabelTemplate, parse_damage_label, parse_overview_label, tokenize_overview
+from fightlog.parser.labels import (
+    UNKNOWN_TYPE,
+    LabelTemplate,
+    parse_damage_label,
+    parse_overview_label,
+    tokenize_overview,
+)
 from fightlog.parser.markup import clean, leading_color, normalize_ws, showinfo_links
 from fightlog.parser.patterns import match_combat, skeleton, split_damage_body, split_last_dash, split_tackle
 from fightlog.services import analysis
@@ -57,11 +64,15 @@ NEUT = (
     "<color=0xffffffff><font size=12><color=0xFFFFB900> <u><b>{label}</b></u></color></font> </b>"
     "<color=0x77ffffff><font size=10> - {module}</font>"
 )
+MISS_OUT = "Your group of {weapon} misses {name} completely - {weapon}"
 TACKLE = (
     "<color=0xffffffff><b>Warp scramble attempt</b> <color=0x77ffffff><font size=10>from</font> "
     "<color=0xffffffff><b><font size=12><color=0xFFFFB900> <u><b>{src}</b></u></color></font> </b> "
     "<color=0x77ffffff><font size=10>to <b><color=0xffffffff></font>{tgt}"
 )
+
+
+NEW_SHIP = UNKNOWN_TYPE.format("Newship")
 
 
 def log_text(*messages, kind="combat", start="2026.10.25 20:19:"):
@@ -115,6 +126,16 @@ class DamageLabelTest(TestCase):
 
     def test_unknown_type_with_other_name_is_a_pilot_in_a_new_hull(self):
         self.assertEqual(parse_damage_label("Someone[ABC](Brand New Hull)", CATALOG).kind, ActorKind.PILOT)
+
+    def test_wrecks_and_containers_are_nobody(self):
+        for label in (
+            "Bad Guy's Wreck[ABC](Minmatar Advanced Cruiser Wreck)",
+            "Loot[ABC](Enormous Freight Container)",
+            "Cargo Container[ABC](Cargo Container)",
+            "Orca Container[ABC](Orca Container)",  # the catalog has this one, as part of a mission
+        ):
+            with self.subTest(label):
+                self.assertEqual(parse_damage_label(label, CATALOG).kind, ActorKind.UNKNOWN)
 
     def test_bare(self):
         a = parse_damage_label("Centii Plague", CATALOG)
@@ -403,7 +424,100 @@ class OverviewLayoutTest(TestCase):
                 self.assertEqual(dict(self.parse(*labels).warnings), {})
 
     def test_the_warning_is_never_mistaken_for_a_line(self):
-        self.assertNotEqual(skeleton(UNREADABLE_LABELS), UNREADABLE_LABELS)
+        for warning in (UNREADABLE_LABELS, NEW_SHIP):
+            self.assertNotEqual(skeleton(warning), warning)
+
+    def test_a_pilot_in_a_ship_newer_than_the_catalog(self):
+        """The labels of known ships show who is the pilot, in any order."""
+        for layout in self.LAYOUTS:
+            if layout in ("{ship} ({pilot})", "[{ship}] {pilot}"):
+                continue  # objects can be called that: "Some Gas (Fullerite-C60)", "[AIR] Bowhead"
+            if layout in ("[{corp}] {pilot} {ship}", "{ship} - {pilot} - [{corp}]"):
+                continue  # where does the ship type end?
+            for name in ("Logi Pilot N", "Rix"):
+                with self.subTest(layout=layout, name=name):
+                    labels = [self.label(layout, *pilot) for pilot in self.PILOTS]
+                    new = self.label(layout, name, "ABC", "PS", "Newship")
+                    expected = (name, "ABC" if "{corp}" in layout else None, "PS" if "{alliance}" in layout else None)
+                    self.assertEqual(self.read(*labels, new)[-1], (*expected, "Newship"))
+                    self.assertEqual(dict(self.parse(*labels, new, "Somebody").warnings), {NEW_SHIP: 1})
+
+    def test_a_new_ship_alone_in_a_usual_layout(self):
+        cases = {
+            "Newship [WEFEW] [FFEW] [Logi Pilot]": ("Logi Pilot", "FFEW", "WEFEW", "Newship"),
+            "Newship [FFEW] [Logi Pilot]": ("Logi Pilot", "FFEW", None, "Newship"),
+            "Newship <WEFEW>[FFEW] Logi Pilot": ("Logi Pilot", "FFEW", "WEFEW", "Newship"),
+        }
+        for label, expected in cases.items():
+            with self.subTest(label):
+                self.assertEqual(self.read(label), [expected])
+                self.assertEqual(dict(self.parse(label).warnings), {NEW_SHIP: 1})
+
+    def test_a_new_ship_named_like_an_old_one(self):
+        """The Navy Issues came later than the plain hulls. "Fleet Issue" is not the pilot of an Oracle."""
+        for layout in (
+            "{ship} [{alliance}] [{corp}] [{pilot}]",
+            "{ship} <{alliance}>[{corp}] {pilot}",
+            "{ship} [{pilot}]",
+        ):
+            with self.subTest(layout):
+                known = self.label(layout, "Logi Pilot A", "FFEW", "WEFEW", "Oracle")
+                new = self.label(layout, "Logi Pilot B", "FFEW", "WEFEW", "Oracle Fleet Issue")
+                read = [(name, ship) for name, _, _, ship in self.read(known, new)]
+                self.assertEqual(read, [("Logi Pilot A", "Oracle"), ("Logi Pilot B", "Oracle Fleet Issue")])
+
+    def test_a_damage_line_tells_a_new_ship_or_its_pilot(self):
+        self.assertEqual(self.read("Newship [Logi Pilot]", damage=["Logi Pilot[FFEW](Loki)"])[0][0], "Logi Pilot")
+        damage = ["Bad Guy[ABC](Newship)"]
+        self.assertEqual(self.read("Newship [Logi Pilot]", damage=damage), [("Logi Pilot", None, None, "Newship")])
+        read = self.read("Newship Logi Pilot (FFEW) [WEFEW]", damage=damage)
+        self.assertEqual(read, [("Logi Pilot", "FFEW", "WEFEW", "Newship")])
+        parsed = self.parse("Newship", damage=damage)
+        self.assertEqual((parsed.events[1].src.kind, parsed.events[1].src.ship), (ActorKind.SHIP_ONLY, "Newship"))
+        self.assertEqual(dict(parsed.warnings), {NEW_SHIP: 1})
+
+    def test_who_is_in_a_new_ship_is_not_guessed(self):
+        """One label with one bracket could be anything. The log still says what is missing."""
+        parsed = self.parse("Loki", "Newship [Logi Pilot]")
+        self.assertEqual(parsed.events[1].src.kind, ActorKind.UNKNOWN)
+        self.assertFalse(is_pvp(parsed.events[1]))
+        self.assertEqual(dict(parsed.warnings), {NEW_SHIP: 1})
+
+    def test_a_new_ship_and_a_pilot_without_a_sign_between_them(self):
+        for layout in ("{ship} {pilot} ({corp}) [{alliance}]", "[{corp}] {pilot} {ship}"):
+            with self.subTest(layout):
+                new = self.label(layout, "Logi Pilot N", "FFEW", "WEFEW", "Newship")
+                parsed = self.parse(*[self.label(layout, *pilot) for pilot in self.PILOTS], new)
+                self.assertEqual(parsed.events[-1].src.kind, ActorKind.UNKNOWN)
+                both = "Newship Logi Pilot N" if layout.startswith("{ship}") else "Logi Pilot N Newship"
+                self.assertEqual(dict(parsed.warnings), {UNKNOWN_TYPE.format(both): 1})
+
+    def test_what_is_no_pilot_in_a_new_ship(self):
+        for known, *others in (
+            ("Loki [WEFEW] [FFEW] [Logi Pilot A]", "Newfort [WEFEW] [FFEW] [J1234 - Some Citadel]"),
+            ("Loki [WEFEW] [FFEW] [Logi Pilot A]", "Corvette Wreck [WEFEW] [FFEW] [Wreck of: Ibis — Pilot B]"),
+            ("Loki [WEFEW] [FFEW] [Logi Pilot A]", "Corvette Wreck [WEFEW] [FFEW] [Pilot B]"),
+            ("Loki [Logi Pilot A]", "Some Gas (Fullerite-C60)", "[NEW] Hauler"),
+            ("Loki (Logi Pilot A)", "Some Gas (Fullerite-C60)"),
+            ("[Logi Pilot A] Loki", "[NEW] Hauler"),
+        ):
+            with self.subTest(others):
+                parsed = self.parse(*[known.replace("Loki", ship) for ship in ("Loki", "Raven", "Drake")], *others)
+                self.assertEqual({e.src.kind for e in parsed.events[3:]}, {ActorKind.UNKNOWN})
+                self.assertEqual(dict(parsed.warnings), {})
+
+    def test_labels_without_a_ship_type_name_no_new_ships(self):
+        for layout in ("{pilot} [{corp}]", "{pilot} [WEFEW] [{corp}]", "{pilot}'s Boat [{corp}] [{pilot}]"):
+            with self.subTest(layout):
+                labels = [layout.format(pilot=pilot, corp="FFEW") for pilot in ("Logi Pilot A", "Logi Pilot B")]
+                parsed = self.parse(*labels)
+                self.assertEqual({e.src.kind for e in parsed.events}, {ActorKind.UNKNOWN})
+                self.assertEqual(dict(parsed.warnings), {UNREADABLE_LABELS: 2})
+
+    def test_a_drone_newer_than_the_catalog(self):
+        parsed = self.parse("Loki [WEFEW] [FFEW] [Logi Pilot A]", "Newdrone II [BCAUS] [KS88] [Newdrone II]")
+        drone = parsed.events[1].src
+        self.assertEqual((drone.kind, drone.name, drone.corp), (ActorKind.DRONE, "Newdrone II", "KS88"))
 
 
 class OverviewLayoutUploadTest(DjangoTestCase):
@@ -479,6 +593,45 @@ class OverviewLayoutUploadTest(DjangoTestCase):
         self.assertContains(page, reverse("fightlog:help"))
         page = self.client.get(Fight.objects.get().get_absolute_url())
         self.assertContains(page, escape(UNREADABLE_LABELS))
+
+    def test_reps_from_a_ship_newer_than_the_catalog(self):
+        rep = REP_IN.format(n=240, label="Newship [WEFEW] [FFEW] [New Pilot]", module="Large Remote Shield Booster II")
+        log = self.upload("{ship} [WEFEW] [{corp}] [{pilot}]", extra=[rep] * 12)
+        rows = analysis.analysis(Fight.objects.get(), {log.pk}, None, 10, False)["pilots"]
+        reps = {row["name"]: (row["corp"], row["ships"], row["rep_out"]["shield"]) for row in rows}
+        self.assertEqual(reps["New Pilot"], ("FFEW", "Newship", 12 * 240))
+        self.assertEqual(log.warnings, {NEW_SHIP: 12})
+
+    def test_a_log_with_nothing_but_a_new_ship_is_a_fight(self):
+        rep = REP_IN.format(n=240, label="Newship [WEFEW] [FFEW] [New Pilot]", module="Large Remote Shield Booster II")
+        file = SimpleUploadedFile("20261025_195145_91000001.txt", log_text(*[rep] * 12))
+        with offline(), self.captureOnCommitCallbacks(execute=True):
+            self.client.post(reverse("fightlog:api_upload"), {"file": file})
+        self.assertEqual(CombatLog.objects.get().status, CombatLog.Status.PARSED)
+        self.assertEqual(set(Participant.objects.values_list("name", flat=True)), {"New Pilot", "Pilot Listener"})
+
+    def test_shot_wrecks_and_containers_are_not_in_the_fight(self):
+        loot = ("Loki Wreck[ABC](Minmatar Advanced Cruiser Wreck)", "Loot[XYZ](Enormous Freight Container)")
+        shots = [DMG_OUT.format(n=805, label=label, weapon="425mm AutoCannon II", q="Hits") for label in loot]
+        log = self.upload(
+            "{ship} [{pilot}]", extra=[*shots, MISS_OUT.format(name="Loot", weapon="425mm AutoCannon II")]
+        )
+        fight = Fight.objects.get()
+        names = set(fight.participants.values_list("name", flat=True))
+        self.assertEqual(names, {"Pilot Listener", "Bad Guy", "Tackle Pilot", *(f"Logi Pilot {x}" for x in "ABC")})
+        result = analysis.analysis(fight, {log.pk}, None, 10, False)
+        self.assertEqual([(row["name"], row["damage"]) for row in result["targets"]], [("Bad Guy", 12 * 300)])
+        dealt = {row["name"]: row["damage_out"] for row in result["pilots"]}
+        self.assertEqual(dealt["Pilot Listener"], 12 * 300)
+
+    def test_shooting_a_container_is_no_fight(self):
+        hit = DMG_OUT.format(
+            n=805, label="Loot[XYZ](Enormous Freight Container)", weapon="425mm AutoCannon II", q="Hits"
+        )
+        file = SimpleUploadedFile("20261025_195145_91000001.txt", log_text(*[hit] * 6))
+        with offline(), self.captureOnCommitCallbacks(execute=True):
+            self.client.post(reverse("fightlog:api_upload"), {"file": file})
+        self.assertEqual((CombatLog.objects.get().status, Fight.objects.count()), (CombatLog.Status.NO_PVP, 0))
 
     def test_the_label_warning_is_kept_among_many_unknown_lines(self):
         unknown = [f"{'x' * i} and{' y' * j}" for i in range(1, 9) for j in range(1, 9)]
@@ -619,6 +772,27 @@ class ReaderTest(TestCase):
         parsed = parse_log(data, CATALOG)
         self.assertEqual(parsed.events[0].src.kind, ActorKind.PILOT)
         self.assertEqual(parsed.events[1].src.kind, ActorKind.PILOT)
+
+    def test_a_bare_name_does_not_tell_the_hull(self):
+        """A miss on a Loki that is podded later is no sighting of the pod."""
+        gun = "425mm AutoCannon II"
+        parsed = parse_log(
+            log_text(
+                MISS_OUT.format(name="Bad Guy", weapon=gun),
+                TACKLE.format(src="you", tgt="Bad Guy"),
+                DMG_OUT.format(n=300, label="Bad Guy[ABC](Loki)", weapon=gun, q="Hits"),
+                DMG_OUT.format(n=300, label="Bad Guy[ABC](Capsule)", weapon=gun, q="Hits"),
+            ),
+            CATALOG,
+        )
+        read = [(e.tgt.kind, e.tgt.name, e.tgt.corp, e.tgt.ship) for e in parsed.events]
+        ships = (None, None, "Loki", "Capsule")
+        self.assertEqual(read, [(ActorKind.PILOT, "Bad Guy", "ABC", ship) for ship in ships])
+        podded = parsed.events[3].t
+        hulls = build_store(parsed.events, 1, parsed.listener).meta["hulls"]
+        self.assertEqual(
+            hulls, [["p:Bad Guy", "Capsule", podded, podded], ["p:Bad Guy", "Loki", podded - 1, podded - 1]]
+        )
 
     def test_context_lines(self):
         data = log_text(
