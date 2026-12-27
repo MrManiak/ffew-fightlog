@@ -12,7 +12,7 @@ from django.core.management import call_command
 from django.test import TestCase as DjangoTestCase
 from django.urls import reverse
 
-from fightlog.catalog import load_catalog
+from fightlog.catalog import LEGACY_NAMES, load_catalog
 from fightlog.models import CombatLog, Fight, Participant
 from fightlog.parser import (
     UNREADABLE_LABELS,
@@ -721,3 +721,15 @@ class CatalogTest(TestCase):
         self.assertTrue(system.is_wspace)
         self.assertEqual(CATALOG.system_by_name("jita").system_id, 30000142)
         self.assertIsNone(CATALOG.system_by_name(None))
+
+    def test_old_names_of_renamed_types(self):
+        for old, new in LEGACY_NAMES.items():
+            with self.subTest(old):
+                self.assertTrue(CATALOG.is_known(new), "renamed again: point the old name at the current one")
+                self.assertEqual(CATALOG.get(old), CATALOG.get(new))
+
+    def test_an_npc_that_was_renamed_stays_an_npc_in_old_logs(self):
+        for weapon in ("Inferno Torpedo", "425mm AutoCannon II"):
+            with self.subTest(weapon):
+                log = parse_log(log_text(DMG_IN.format(n=52, label="SARO Nemesis", weapon=weapon, q="Hits")))
+                self.assertEqual([e.src.kind for e in log.events], [ActorKind.NPC])

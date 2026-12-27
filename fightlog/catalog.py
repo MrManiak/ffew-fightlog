@@ -33,6 +33,18 @@ TURRET_GROUP_NAMES = frozenset({"Energy Weapon", "Projectile Weapon", "Hybrid We
 # Names old logs use for types that have since been renamed.
 LEGACY_NAMES = {
     "Ansiblex Jump Gate": "Ansiblex Jump Bridge",
+    "Express Power-Drainer": "Power-Drainer",
+    "Express Tool-Swiper": "Tool-Swiper",
+    "Guristas Info Siphon": "Guristas Info Shard S",
+    "Prototype 'Pluto' Ice Harvesting Drone": "'Pluto' Ice Harvesting Drone",
+    "Prototype 'Pluto' Mining Drone": "'Pluto' Mining Drone",
+    "SARO Confessor": "Detainer Confessor",
+    "SARO Curse": "Counter-Curse",
+    "SARO Nemesis": "Flashbang Nemesis",
+    "SARO Pacifier": "Subduing Pacifier",
+    "SARO Phobos": "Detainer Phobos",
+    "SARO Skybreaker": "Detector Skybreaker",
+    "SARO Talos": "Tactical Talos",
 }
 
 

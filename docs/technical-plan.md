@@ -273,7 +273,7 @@ ESI name lookups are **never** used to classify bare names: "Emergent Warden", "
 
 ### 4.5 Deleting fights (`services/deletion.py`)
 
-Added after v0.2.0. Only users with `curate_fights` can delete, restore or purge a fight.
+Added in v0.3.0. Only users with `curate_fights` can delete, restore or purge a fight.
 
 - **Deleting** sets `deleted_at`, `deleted_by`, `deleted_reason` and `purge_after` (now + `FIGHTLOG_DELETED_FIGHT_RETENTION_DAYS`, 7) and writes a `delete` `FightChange`. Nothing else changes: the fight keeps its engagements, data and history.
 - **While deleted**, the fight:
