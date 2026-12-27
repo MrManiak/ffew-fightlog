@@ -39,6 +39,9 @@ class Fight(models.Model):
     zkb_window_start = models.DateTimeField(null=True, blank=True)
     zkb_window_end = models.DateTimeField(null=True, blank=True)
     zkb_checked_at = models.DateTimeField(null=True, blank=True)
+    # Fingerprint of the logs the last check went by. When it isn't that of the fight's logs now, or
+    # is blank (not known), the next rebuild queues another check.
+    zkb_coverage = models.CharField(max_length=40, blank=True)
     deleted_at = models.DateTimeField(null=True, blank=True, db_index=True)
     deleted_by = models.ForeignKey(
         settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.SET_NULL, related_name="+"

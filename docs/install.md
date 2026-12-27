@@ -97,7 +97,7 @@ A log for a character nobody in the Auth owns is accepted from `upload_any_log` 
 
 ## 6. Who counts as friendly
 
-Our side is seeded from characters registered in the Auth, so alliance members are friendly without any setup. Allies who aren't in the Auth can be added by a curator on *Fight Logs → Allies*, or by an admin under *Fightlog → Friendly entities*. A fight in which none of ours took part still gets its sides split, with the friendly side left empty.
+Our side is seeded from characters registered in the Auth, so alliance members are friendly without any setup. Allies who aren't in the Auth can be added by a curator on *Fight Logs → Allies*, or by an admin under *Fightlog → Friendly entities*. Listing a corporation makes only that corporation friendly, not the rest of its alliance, unless one of its pilots in the fight is registered in the Auth. A fight in which none of ours took part still gets its sides split, with the friendly side left empty.
 
 ## 7. Discord (optional)
 

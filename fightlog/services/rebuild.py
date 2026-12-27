@@ -17,7 +17,7 @@ from fightlog.analysis.dedupe import assign_dup_groups
 from fightlog.analysis.hulls import HullTimeline
 from fightlog.analysis.identity import FRIENDLY_ACT, HOSTILE_ACT, display_name
 from fightlog.analysis.offsets import estimate_offsets
-from fightlog.analysis.sides import KillmailEvidence, Party, collect_interactions, guess_sides
+from fightlog.analysis.sides import KillmailEvidence, collect_interactions, guess_sides, make_party, move_for
 from fightlog.analysis.store import FIGHT_COLUMNS, EventStore
 from fightlog.catalog import load_catalog
 from fightlog.models import (
@@ -34,7 +34,7 @@ from fightlog.models import (
 )
 from fightlog.parser import ActorKind, ContextEvent, ContextKind
 
-from . import resolve
+from . import resolve, zkb
 from .fights import is_kept_when_empty
 
 logger = get_extension_logger(__name__)
@@ -150,6 +150,68 @@ def system_from_logs(logs: list[CombatLog], start: int, end: int) -> tuple[str |
     return (names.most_common(1)[0][0] if names else None), False
 
 
+def identify(
+    actor_info: dict, resolved: dict, km_affiliation: dict, corps: dict, alliances: dict, at: datetime
+) -> dict[str, dict]:
+    """Who each actor flew for (plan §5.2), so that everyone with the same corporation ticker ends up together.
+
+    A ticker in a log is from the time of the fight. ESI, and our cache of it, only know where a pilot was at some
+    other time. So a ticker means the corporation it belongs to, never the one we have on file for a pilot seen with it.
+    """
+    corp_by_ticker = {corp.ticker: corp_id for corp_id, corp in sorted(corps.items())}
+    alliance_by_ticker = {alliance.ticker: alliance_id for alliance_id, alliance in sorted(alliances.items())}
+    # One alliance for all of a corporation: what this fight's killmails say, else ESI's answer closest to the fight.
+    answers = [(corp.fetched_at, corp.id, corp.alliance_id) for corp in corps.values()]
+    answers += [(rn.resolved_at, rn.corporation_id, rn.alliance_id) for rn in resolved.values()]
+    answers.sort(key=lambda answer: abs(answer[0] - at), reverse=True)
+    alliance_of = {corp_id: alliance_id for _, corp_id, alliance_id in answers}
+    alliance_of.update({corp_id: alliance_id for _, corp_id, alliance_id in km_affiliation.values()})
+    alliance_of[None] = None
+    # Only overview labels can show an alliance ticker, and it holds for the pilots without such a label too.
+    alliance_label = {i["corp"]: i["alliance"] for i in actor_info.values() if i.get("corp") and i.get("alliance")}
+
+    identity: dict[str, dict] = {}
+    for key, info in actor_info.items():
+        if info.get("kind") not in PARTY_KINDS:
+            continue
+        ticker = info.get("corp")
+        character_id = corp_id = alliance_id = None
+        rn = resolved.get(info.get("name")) if key.startswith("p:") else None
+        if rn and rn.character_id:
+            character_id, corp_id = rn.character_id, rn.corporation_id
+        if key in km_affiliation:
+            character_id, corp_id, alliance_id = km_affiliation[key]
+        elif ticker in corp_by_ticker:
+            corp_id = corp_by_ticker[ticker]
+        elif ticker in alliance_by_ticker:
+            # An overview label with only the alliance's ticker reads like one with only the corporation's.
+            alliance_id, ticker = alliance_by_ticker[ticker], None
+            if alliance_of.get(corp_id) != alliance_id:
+                corp_id = None
+        elif ticker and corp_id in corps:
+            corp_id = None  # that corporation has another ticker: the pilot has moved, before the fight or since
+        if corp_id in corps:
+            ticker = corps[corp_id].ticker
+        alliance_ticker = alliance_label.get(ticker) or info.get("alliance")
+        alliance_id = alliance_id or alliance_of.get(corp_id) or alliance_by_ticker.get(alliance_ticker)
+        if alliance_id in alliances:
+            alliance_ticker = alliances[alliance_id].ticker
+        identity[key] = {
+            "character_id": character_id,
+            "corp_id": corp_id,
+            "corp_ticker": (ticker or "")[:10],
+            "alliance_id": alliance_id,
+            "alliance_ticker": (alliance_ticker or "")[:10],
+        }
+    return identity
+
+
+def friendly_groups() -> set[str]:
+    """The groups (see ``Party``) of the allies configured by curators."""
+    kinds = {FriendlyEntity.EntityType.ALLIANCE: "a", FriendlyEntity.EntityType.CORPORATION: "c"}
+    return {f"{kinds[e.entity_type]}:{e.entity_id}" for e in FriendlyEntity.objects.all()}
+
+
 class FightRebuilder:
     def __init__(self, fight: Fight):
         self.fight = fight
@@ -182,6 +244,7 @@ class FightRebuilder:
             for key, info in actor_info.items()
             if key.startswith("p:") and info.get("name") and info.get("kind") in PARTY_KINDS
         }
+        zkb.drop_stray_kills(fight)
         killmail_links = list(fight.fight_killmails.select_related("killmail"))
         km_char_ids = set()
         for link in killmail_links:
@@ -189,6 +252,10 @@ class FightRebuilder:
             km_char_ids.add(km.victim_character_id)
             km_char_ids.update(a.get("character_id") for a in km.attackers)
         km_names = resolve.resolve_character_ids(km_char_ids) if km_char_ids else {}
+        # No log shows the corporation of these, the uploaders above all. One who joined since we last asked
+        # would bring his former alliance to our side.
+        unlabelled = {info.get("name") for info in actor_info.values() if not info.get("corp")}
+        resolve.resolve_names(pilot_names & unlabelled, since=_dt(start))
         resolved = resolve.resolve_names(pilot_names | set(km_names.values()))
 
         # Killmail affiliations are historical: they win for pilots on this fight's killmails.
@@ -226,42 +293,7 @@ class FightRebuilder:
         corps = resolve.corporations(corp_ids)
         alliance_ids.update(c.alliance_id for c in corps.values() if c.alliance_id)
         alliances = resolve.alliances(alliance_ids)
-        ticker_to_corp: dict[str, int] = {}
-        for key, info in actor_info.items():
-            rn = resolved.get(info.get("name")) if key.startswith("p:") else None
-            if rn and rn.corporation_id and info.get("corp"):
-                ticker_to_corp.setdefault(info["corp"], rn.corporation_id)
-        for corp in corps.values():
-            ticker_to_corp.setdefault(corp.ticker, corp.id)
-        ticker_to_alliance = {a.ticker: a.id for a in alliances.values()}
-
-        identity: dict[str, dict] = {}
-        for key, info in actor_info.items():
-            if info.get("kind") not in PARTY_KINDS:
-                continue
-            character_id = corp_id = alliance_id = None
-            rn = resolved.get(info.get("name")) if key.startswith("p:") else None
-            if rn and rn.character_id:
-                character_id, corp_id, alliance_id = rn.character_id, rn.corporation_id, rn.alliance_id
-            if info.get("corp") and info["corp"] in ticker_to_corp:
-                fight_time_corp = ticker_to_corp[info["corp"]]
-                if fight_time_corp != corp_id:
-                    corp_id = fight_time_corp
-                    alliance_id = corps[corp_id].alliance_id if corp_id in corps else None
-            if key in km_affiliation:
-                character_id, corp_id, alliance_id = km_affiliation[key]
-            if not alliance_id and info.get("alliance") in ticker_to_alliance:
-                alliance_id = ticker_to_alliance[info["alliance"]]
-            if corp_id and not alliance_id and corp_id in corps:
-                alliance_id = corps[corp_id].alliance_id
-            identity[key] = {
-                "character_id": character_id,
-                "corp_id": corp_id,
-                "corp_ticker": (corps[corp_id].ticker if corp_id in corps else info.get("corp")) or "",
-                "alliance_id": alliance_id,
-                "alliance_ticker": (alliances[alliance_id].ticker if alliance_id in alliances else info.get("alliance"))
-                or "",
-            }
+        identity = identify(actor_info, resolved, km_affiliation, corps, alliances, _dt(start))
         owned_ids = set(
             CharacterOwnership.objects.filter(
                 character__character_id__in=[i["character_id"] for i in identity.values() if i["character_id"]]
@@ -277,25 +309,40 @@ class FightRebuilder:
             key = listener_keys[log.pk]
             if key in identity and log.listener_character_id:
                 identity[key]["character_id"] = identity[key]["character_id"] or log.listener_character_id
-        # 3. Hulls, then cross-log duplicates.
+        # 3. Hulls, then cross-log duplicates. Matching names ship-only actors event by event.
         hulls = HullTimeline()
         for key, ship, first, last, log_id in hull_obs:
             hulls.add(key, ship, first, last, "killmail" if log_id is None else "peer_log")
-        _, peer_matches = assign_dup_groups(store, listener_keys, hulls, app_settings.FIGHTLOG_DEDUPE_TOLERANCE_SECONDS)
+        attribution_overrides = {
+            f"s:{o.log_id}:{o.polarity}:{o.raw_label}": o.participant_key
+            for o in AttributionOverride.objects.filter(fight=fight)
+            if o.participant_key in identity  # the chosen pilot may have left with a deleted or moved log
+        }
+        assign_dup_groups(
+            store,
+            listener_keys,
+            hulls,
+            app_settings.FIGHTLOG_DEDUPE_TOLERANCE_SECONDS,
+            {label: actor_info[pilot_key] for label, pilot_key in attribution_overrides.items()},
+        )
 
         # 4. Sides.
+        allies = friendly_groups()
         parties = {
-            key: Party(
-                key=key,
-                corp_id=ident["corp_id"],
-                corp_ticker=ident["corp_ticker"] or None,
-                alliance_id=ident["alliance_id"],
-                alliance_ticker=ident["alliance_ticker"] or None,
+            key: make_party(
+                key,
+                ident["corp_id"],
+                ident["corp_ticker"],
+                ident["alliance_id"],
+                ident["alliance_ticker"],
+                allies,
                 aa_owned=bool(ident["character_id"])
                 and (ident["character_id"] in owned_ids or ident["character_id"] in owned_listener_ids),
             )
             for key, ident in identity.items()
         }
+        # Registered pilots bring their alliance along, also when their own corporation is listed.
+        allies |= {f"a:{identity[key]['alliance_id']}" for key, party in parties.items() if party.aa_owned}
         hostile, friendly, aoe = collect_interactions(store, set(parties))
         fleet_pairs = []
         for log in logs.values():
@@ -318,11 +365,9 @@ class FightRebuilder:
                     attackers.append((f"p:{name}", a.get("damage_done", 0) / total, bool(a.get("aoe_suspect"))))
             victim = km_names.get(km.victim_character_id)
             killmail_evidence.append(KillmailEvidence(f"p:{victim}" if victim else None, attackers))
-        friendly_groups = set()
-        for entity in FriendlyEntity.objects.all():
-            friendly_groups.add(("a:" if entity.entity_type == "alliance" else "c:") + str(entity.entity_id))
         overrides = {o.participant_key: o for o in SideOverride.objects.filter(fight=fight).select_related("side")}
-        pinned = {k: o.side.order for k, o in overrides.items() if o.side is not None}
+        pinned = {k: o.side.order if o.side else None for k, o in overrides.items()}
+        shown = fight.participants.filter(side__isnull=False, side_source="auto").values_list("key", "side__order")
         result = guess_sides(
             parties,
             hostile,
@@ -330,10 +375,16 @@ class FightRebuilder:
             aoe,
             fleet_pairs,
             killmail_evidence,
-            friendly_groups,
+            allies,
             pinned=pinned,
             min_confidence=app_settings.FIGHTLOG_SIDE_MIN_CONFIDENCE,
+            shown=dict(shown),
+            named=set(fight.sides.filter(name_is_manual=True).values_list("order", flat=True)),
         )
+        for key, party in parties.items():
+            covered_by = move_for(party, overrides)
+            if covered_by:
+                overrides[key] = overrides[covered_by]
         side_index: dict[str, int | None] = {}
         for key in parties:
             if key in overrides:
@@ -341,7 +392,7 @@ class FightRebuilder:
             else:
                 side_index[key] = result.side_of(key)
 
-        # 5. Ship-only actors.
+        # 5. Ship-only actors: the events that matching could not name.
         actor_times: dict[str, list[int]] = defaultdict(list)
         src_col, tgt_col = store.column("src"), store.column("tgt")
         for i in range(len(store)):
@@ -349,6 +400,9 @@ class FightRebuilder:
                 key = store.actors[idx]["key"]
                 if key.startswith("s:"):
                     actor_times[key].append(times[i])
+        for key in [k for k, info in actor_info.items() if info.get("kind") == ActorKind.SHIP_ONLY]:
+            if key not in actor_times:
+                del actor_info[key]
         ship_only = []
         for key, ts in actor_times.items():
             parsed = parse_ship_only_key(key)
@@ -361,20 +415,20 @@ class FightRebuilder:
                         actor_info[key].get("ship") or parsed[2],
                         ts,
                         listener_keys[parsed[0]],
+                        frozenset(filter(None, (actor_info[key].get("corp"), actor_info[key].get("alliance")))),
                     )
                 )
-        log_windows = {}
-        log_col = store.column("log_id")
-        for i in range(len(store)):
-            key = listener_keys.get(log_col[i])
-            first_last = log_windows.get(key)
-            log_windows[key] = (times[i], times[i]) if first_last is None else (first_last[0], times[i])
-        attribution_overrides = {
-            f"s:{o.log_id}:{o.polarity}:{o.raw_label}": o.participant_key
-            for o in AttributionOverride.objects.filter(fight=fight)
-        }
+        log_windows: dict[str, tuple[int, int]] = {}  # from login to the upload: what a listener's logs cover
+        for log_id, log in logs.items():
+            shift = offsets.get(log_id, 0)
+            first = int((log.session_started_at or log.first_event_at).timestamp()) - shift
+            # The client writes until the upload, also when nothing more happens to the pilot.
+            last = int(max(log.last_event_at, log.created_at).timestamp()) - shift
+            before = log_windows.get(listener_keys[log_id], (first, last))
+            log_windows[listener_keys[log_id]] = (min(first, before[0]), max(last, before[1]))
         pilots = {k for k, i in actor_info.items() if i.get("kind") == ActorKind.PILOT and k in parties}
-        attributions = attribute(ship_only, peer_matches, side_index, pilots, hulls, log_windows, attribution_overrides)
+        tickers = {k: {i["corp_ticker"], i["alliance_ticker"]} - {""} for k, i in identity.items()}
+        attributions = attribute(ship_only, side_index, pilots, hulls, log_windows, attribution_overrides, tickers)
         for actor in ship_only:
             if actor.key in attributions:
                 side_index[actor.key] = side_index.get(attributions[actor.key][0])
@@ -460,7 +514,7 @@ class FightRebuilder:
         listener_set = set(listener_keys.values())
         rows = {}
         for key, info in wanted.items():
-            ident = identity.get(key, {})
+            ident = identity.get(key) or {"corp_ticker": info.get("corp"), "alliance_ticker": info.get("alliance")}
             side_order = side_index.get(key)
             group = result.group_of.get(key)
             participant = existing.get(key) or Participant(fight=fight, key=key)
@@ -472,9 +526,9 @@ class FightRebuilder:
             )[:255]
             participant.character_id = ident.get("character_id")
             participant.corporation_id = ident.get("corp_id")
-            participant.corporation_ticker = (ident.get("corp_ticker") or info.get("corp") or "")[:10]
+            participant.corporation_ticker = (ident["corp_ticker"] or "")[:10]
             participant.alliance_id = ident.get("alliance_id")
-            participant.alliance_ticker = (ident.get("alliance_ticker") or info.get("alliance") or "")[:10]
+            participant.alliance_ticker = (ident["alliance_ticker"] or "")[:10]
             participant.side = sides.get(side_order) if side_order is not None else None
             participant.side_source = "manual" if key in overrides else "auto"
             participant.side_confidence = result.confidence.get(group, 0.0) if group else 0.0
@@ -549,12 +603,13 @@ class FightRebuilder:
 
     def _title(self, start: int, sides: dict[int, Side]) -> str:
         friendly_side = sides.get(0)
-        if friendly_side is not None and not friendly_side.participants.exists() and 1 in sides:
-            # None of ours took part: name the fight after the two largest other sides.
-            first, second = self._group_label(sides.get(1)) or "Unknown", self._group_label(sides.get(2)) or "Unknown"
-        else:
+        # Side 1 can be empty: a side that a curator named keeps its number.
+        labels = [self._group_label(sides[order]) for order in sorted(sides) if order]
+        first, second, *_ = [label for label in labels if label] + ["Unknown"] * 2
+        if friendly_side is None or friendly_side.participants.exists() or 1 not in sides:
+            # Otherwise none of ours took part: the fight is named after the two largest other sides.
+            second = first
             first = app_settings.FIGHTLOG_FRIENDLY_LABEL or self._group_label(friendly_side) or "Friendly"
-            second = self._group_label(sides.get(1)) or "Unknown"
         title = f"{_dt(start):%Y-%m-%d %H:%M} — {first} vs {second}"
         if self.fight.system:
             title += f" — {self.fight.system.name}"

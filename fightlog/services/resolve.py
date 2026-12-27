@@ -80,29 +80,34 @@ def _chunks(items: list, size: int):
         yield items[i : i + size]
 
 
-def _store_affiliations(rows_by_id: dict[int, ResolvedName]) -> None:
+def _store_affiliations(rows_by_id: dict[int, ResolvedName]) -> bool:
     ids = [cid for cid in rows_by_id if cid]
     for chunk in _chunks(ids, 1000):
         try:
             affiliations = esi_affiliations(chunk)
         except Exception as ex:  # noqa: BLE001 - ESI is optional
             logger.warning("ESI affiliation lookup failed: %s", ex)
-            return
+            return False
         for row in affiliations:
             rn = rows_by_id.get(row.get("character_id"))
             if rn:
                 rn.corporation_id = row.get("corporation_id")
                 rn.alliance_id = row.get("alliance_id")
+    return True
 
 
-def resolve_names(names) -> dict[str, ResolvedName]:
-    """Character names → ResolvedName rows (character_id None when no such character)."""
+def resolve_names(names, since=None) -> dict[str, ResolvedName]:
+    """Character names → ResolvedName rows (character_id None when no such character).
+
+    ``since``: ask again for those last asked before then.
+    """
     wanted = {n for n in names if n and len(n) <= 100}
     if not wanted:
         return {}
     now = timezone.now()
     found = {rn.name: rn for rn in ResolvedName.objects.filter(name__in=wanted)}
-    stale = [n for n in wanted if n not in found or now - found[n].resolved_at > NAME_MAX_AGE]
+    oldest = max(now - NAME_MAX_AGE, since or now - NAME_MAX_AGE)
+    stale = [n for n in wanted if n not in found or found[n].resolved_at < oldest]
     if stale:
         resolved: dict[str, int] = {}
         try:
@@ -118,15 +123,16 @@ def resolve_names(names) -> dict[str, ResolvedName]:
             return found
         rows: dict[int, ResolvedName] = {}
         for name in stale:
-            rn = found.get(name) or ResolvedName(name=name)
+            rn = found.setdefault(name, ResolvedName(name=name, resolved_at=now))
             rn.character_id = resolved.get(name)
-            rn.resolved_at = now
-            found[name] = rn
             if rn.character_id:
                 rows[rn.character_id] = rn
-        _store_affiliations(rows)
+        answered = _store_affiliations(rows)
         for name in stale:
             rn = found[name]
+            if rn.character_id and not answered:
+                continue  # what we have is as old as it was: ask again next time
+            rn.resolved_at = now
             ResolvedName.objects.update_or_create(
                 name=name,
                 defaults={

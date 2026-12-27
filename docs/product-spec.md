@@ -61,6 +61,7 @@ This section was checked against about 16,000 local logs (2022–2026), five log
   - The label is stored per EVE account and shared by that account's characters. Importing an overview profile can replace it.
   - The stock label is roughly `Sabre <FERRA>[ECCON] Feson`: ship type, alliance ticker in angle brackets, corporation ticker in square brackets, then the pilot's name.
   - Custom labels seen in the corpus: ship type only (`boosted by Loki`), `Ship [Pilot]`, and a full label with ship, pilot, `(corp)`, `[alliance]` and ship name.
+  - The fields can be in any order, for example `Ship [Pilot] [CORP]` or `[CORP] Pilot (Ship)`.
   - Drones get a label too, with their own name in the pilot slot (`Acolyte II [BCAUS] [KS88] [Acolyte II] -`).
   - Tickers can contain spaces (`[J  H]`), and angle brackets are written to the file as `&lt;` and `&gt;`.
 - **NPCs** get no label, just their name.
@@ -140,7 +141,7 @@ This section was checked against about 16,000 local logs (2022–2026), five log
 - **A help page** explains:
   - where the Gamelogs folder is on Windows, Mac and Linux
   - the overview ship label, which decides how reps, cap, neuts, jams and tackle name pilots. This is the single most useful setting a fleet can change.
-    - Any label that includes the pilot's name works, and the stock label does.
+    - Any label that shows the ship type and the pilot's name works, in any order, with the tickers in brackets and nothing but spaces or dashes in between. The stock label does.
     - A label that shows only the ship type leaves those actions unattributed.
     - The label is per EVE account and can come from an overview profile, so an alliance overview profile with a good label is the easiest fix.
 
@@ -149,6 +150,7 @@ This section was checked against about 16,000 local logs (2022–2026), five log
 - **Engagements.** In each log, PvP combat separated by more than a configurable quiet gap (default about 5 minutes) becomes a separate engagement.
 - **Joining.** Engagements from different logs join the same fight when their time windows overlap (within a tolerance) and they share participants. New uploads join existing fights automatically.
 - **Automatic merging never touches a curated fight**, meaning one that anyone has edited.
+- **Parsing a log again**, or replacing it with a longer copy, keeps its fights. Their links, titles, notes and choices stay, and so do splits and moves made by hand.
 - **Auto title:** `YYYY-MM-DD HH:MM — <friendly label> vs <largest hostile alliance or corp> [— System]`. The friendly label comes from a setting, and defaults to the friendly side's largest alliance ticker.
 - **Curation.** Curators and contributors can rename a fight, merge fights, split a fight at a timestamp, and move an engagement to another fight.
 - **Merging** keeps one fight: the curated one, otherwise the one with more logs.
@@ -168,7 +170,7 @@ This section was checked against about 16,000 local logs (2022–2026), five log
 - **Killmails:**
   - The victim against the attackers, and the attackers against each other, weighted by each attacker's share of the damage.
   - Attackers who were probably smartbombing are left out. That means their killmail weapon is their own hull, a smartbomb or a bomb, or our logs only ever saw AoE damage from them.
-- **Groups:** pilots are grouped by alliance (looked up through EVE's API), otherwise by corporation.
+- **Groups:** pilots are grouped by alliance (looked up through EVE's API), otherwise by corporation. A corporation listed as an ally is a group of its own, even when it is in an alliance.
 - **Starting points:**
   - Characters registered in this Auth, and allies configured by curators, are friendly.
   - Logs from characters nobody in the Auth owns don't count as a starting point.
@@ -181,11 +183,13 @@ This section was checked against about 16,000 local logs (2022–2026), five log
 - **With a single log**, sides are Friendly, Hostile or Unknown. Killmails often settle the rest (see the acceptance scenarios).
 
 **Ship-type-only actors** ("repped by Loki"):
-- **Crediting.** The actor is credited to a pilot only when exactly one candidate remains: on the same side, flying that ship at the time, and not ruled out by their own log. A pilot whose log shows no matching rep didn't send it.
+- **Crediting is per action.** When another log names who did it, the action goes to that pilot. The rest of the label is credited to a pilot only when exactly one candidate remains: on the same side, flying that ship at the time, and not ruled out by their own log. A pilot whose log shows no matching rep didn't send it. When their log covers only some of the actions, they could have sent the others, so nobody is credited.
 - **Otherwise** it is shown as *Unknown Loki (friendly)*.
-- **Manual attribution.** Curators can attribute an unknown actor to a pilot.
+- **Manual attribution.** Curators can attribute an unknown actor to a pilot. This never takes actions from pilots whom a log names.
 
 **Manual changes:** curators can move participants or whole groups between sides and rename sides. These changes survive re-parses and new uploads.
+- A single pilot moves alone. A moved alliance or corporation includes its pilots from later uploads.
+- The latest choice counts, and a move can be undone.
 
 ### 4. Fight page
 
@@ -220,7 +224,7 @@ This section was checked against about 16,000 local logs (2022–2026), five log
   - number of shooters
   - reps received over that window
 - **Per-pilot drill-down:** that pilot's own timeline, targets, weapons, who repped them and who ewar'd them.
-- **Log panel:** every contributing log with its listener, uploaders, time range, event counts, parse warnings, and estimated clock offset (flagged when large).
+- **Log panel:** every contributing log with its listener, uploaders, time range, event counts, parse warnings, and estimated clock offset (flagged when large). A log whose overview label can't be read says so, here and on *My logs*, with a link to the help page.
   - Any viewer can toggle logs on or off. This is a local view filter and changes nothing for other people.
   - Curators and contributors can mark a log *excluded* for everyone, with a reason. Viewers can still re-include it locally.
   - All numbers, charts and tables recalculate from the active log set.
@@ -245,12 +249,13 @@ This section was checked against about 16,000 local logs (2022–2026), five log
 - **Widening the window.** Kills within 15 minutes of the fight that share at least two pilots with it are added as well, for up to two rounds. This catches the tackler who died just before the main fight.
 - **What kills provide:** the system (the most common one among kills inside the log window), losses, ISK destroyed, side evidence, and markers on the timeline. Each kill links to its zKillboard page.
 - **Related kills.** Kills in other systems, or outside the log window, are shown as related.
+- **One fight per kill.** After a split, each kill belongs to one half only, by its time. When two fights from the same logs both have a kill, it belongs to the one whose logs name more than one of its pilots, or else to the one it is closer to in time. A kill during both can count in both.
 - **Where the system comes from**, in order of trust:
   1. A curator.
   2. zKillboard.
   3. A log, but only if no wormhole jump could have happened since the log's last system line.
   4. "J-space, system unknown".
-- **Re-checks.** Recent fights are checked again later, because kills reach zKillboard with a delay.
+- **Re-checks.** Recent fights are checked again 1, 6 and 24 hours after they ended, because kills reach zKillboard with a delay. A fight is also checked again whenever its logs change.
 
 ### 7. Discord posting (explicit only)
 

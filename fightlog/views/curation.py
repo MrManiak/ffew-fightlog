@@ -66,11 +66,19 @@ def edit(request, fight_id: int, action: str):
         if not curation.set_system(fight, post.get("system", ""), user):
             messages.error(request, "No solar system with that name.")
     elif action == "side":
-        keys = post.getlist("keys")
+        posted = list(dict.fromkeys(post.getlist("keys")))
+        known = set(fight.participants.values_list("key", flat=True)) | set(curation.side_groups(fight))
+        keys = [key for key in posted if key in known]
+        if len(keys) < len(posted):
+            messages.error(request, "Some of the chosen pilots or groups are no longer in this fight.")
         side_id = post.get("side")
-        side = None if side_id in (None, "", "0") else get_object_or_404(Side, pk=side_id, fight=fight)
-        if keys:
-            curation.set_side(fight, keys, side, user)
+        if side_id == "auto":
+            if keys and not curation.reset_side(fight, keys, user):
+                messages.info(request, "Nothing to undo. A pilot moved with a whole group goes back with that group.")
+        else:
+            side = None if side_id in (None, "", "0") else get_object_or_404(Side, pk=side_id, fight=fight)
+            if keys:
+                curation.set_side(fight, keys, side, user)
     elif action == "side_rename":
         side = get_object_or_404(Side, pk=post.get("side"), fight=fight)
         curation.rename_side(side, post.get("name", "").strip() or side.name, user)

@@ -6,6 +6,7 @@ A listener's own log never names their hull. Other logs' labels and killmails do
 from bisect import bisect_right
 from collections import defaultdict
 from dataclasses import dataclass
+from itertools import accumulate
 
 NEAR_SECONDS = 900  # an observation this close to t still counts when nothing brackets t
 
@@ -22,6 +23,7 @@ class HullTimeline:
     def __init__(self):
         self._obs: dict[str, list[HullObservation]] = defaultdict(list)
         self._starts: dict[str, list[int]] = {}
+        self._ended_last: dict[str, list[HullObservation]] = {}  # of each sighting and those that began before it
 
     def add(self, key: str, ship: str, first: int, last: int, source: str) -> None:
         if not ship:
@@ -33,6 +35,7 @@ class HullTimeline:
         if key not in self._starts:
             self._obs[key].sort(key=lambda o: (o.first, o.last))
             self._starts[key] = [o.first for o in self._obs[key]]
+            self._ended_last[key] = list(accumulate(self._obs[key], lambda a, b: a if a.last > b.last else b))
         return self._obs[key]
 
     def known(self, key: str) -> bool:
@@ -44,9 +47,12 @@ class HullTimeline:
             return None
         starts = self._starts[key]
         i = bisect_right(starts, t) - 1
-        before = obs[i] if i >= 0 else None
+        # Sightings overlap: one log can have seen the same hull before and after what another log saw.
+        before = self._ended_last[key][i] if i >= 0 else None
+        if before and t <= before.last:
+            before = next(o for o in reversed(obs[: i + 1]) if t <= o.last)
         after = obs[i + 1] if i + 1 < len(obs) else None
-        if before and before.first <= t <= before.last:
+        if before and t <= before.last:
             return before.ship
         if before and after and before.ship == after.ship:
             return before.ship

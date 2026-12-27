@@ -1,5 +1,6 @@
 """Curation actions with history (technical plan §4.4 and §8)."""
 
+from dataclasses import dataclass, field
 from datetime import datetime
 from datetime import timezone as dt_timezone
 
@@ -9,6 +10,7 @@ from django.utils import timezone
 
 from fightlog import app_settings
 from fightlog.analysis.attribution import parse_ship_only_key
+from fightlog.analysis.sides import GROUP_PREFIX, make_party
 from fightlog.analysis.store import EventStore
 from fightlog.models import (
     AttributionOverride,
@@ -19,12 +21,27 @@ from fightlog.models import (
     FightChange,
     FightKillmail,
     FightRedirect,
+    Participant,
     Side,
     SideOverride,
     Tag,
 )
 
 from .fights import bump_versions, queue_rebuilds, record_change
+from .rebuild import friendly_groups
+
+# The only fight columns a merge writes to the survivor: a delete made meanwhile must stand.
+MERGED_FIELDS = [
+    "title",
+    "title_is_manual",
+    "notes",
+    "system",
+    "system_source",
+    "start_at",
+    "end_at",
+    "is_curated",
+    "updated_at",
+]
 
 
 def _side_for_order(fight: Fight, order: int, name: str | None = None) -> Side:
@@ -87,7 +104,7 @@ def merge_fights(fights: list[Fight], user=None) -> Fight:
             FightRedirect.objects.update_or_create(old_id=other.pk, defaults={"fight": survivor})
             absorbed.append(other.pk)
             other.delete()
-        survivor.save()
+        survivor.save(update_fields=MERGED_FIELDS)
         record_change(survivor, user, FightChange.Action.MERGE, absorbed=absorbed)
         bump_versions([survivor.pk])
     queue_rebuilds([survivor.pk], countdown=2)
@@ -126,6 +143,14 @@ def split_fight(fight: Fight, at: datetime, user) -> Fight:
                         actor_keys=engagement.actor_keys,
                         store=after.encode(app_settings.FIGHTLOG_MAX_BLOB_BYTES),
                     )
+        # Both halves start with every kill, and the rebuild of each drops those of the other.
+        FightKillmail.objects.bulk_create(
+            FightKillmail(fight=new, killmail_id=killmail_id, role=role)
+            for killmail_id, role in fight.fight_killmails.values_list("killmail_id", "role")
+        )
+        for half in (fight, new):
+            if not half.engagements.exists():  # no logs, so no time its kills could have happened in
+                half.fight_killmails.all().delete()
         from .clustering import refresh_window
 
         refresh_window(fight)
@@ -190,15 +215,103 @@ def set_system(fight: Fight, system_name: str, user) -> bool:
     return True
 
 
+@dataclass
+class SideGroup:
+    """Pilots who are placed on a side together: an alliance, else a corporation."""
+
+    key: str  # what a move of the whole group is stored under
+    pilots: list[Participant] = field(default_factory=list)
+    other_keys: set[str] = field(default_factory=set)  # its other names, and those of its corporations
+
+    @property
+    def label(self) -> str:
+        pilot, kind = self.pilots[0], self.key.split(":")[1]
+        ticker = pilot.alliance_ticker if kind in ("a", "at") else pilot.corporation_ticker
+        count = len(self.pilots)
+        return f"{ticker or self.key.split(':', 2)[2]} ({count} pilot{'' if count == 1 else 's'})"
+
+    @property
+    def side_names(self) -> str:
+        return ", ".join(sorted({pilot.side.name if pilot.side else "Unknown" for pilot in self.pilots}))
+
+    @property
+    def is_moved(self) -> bool:
+        return all(pilot.side_source == "manual" for pilot in self.pilots)
+
+
+def side_groups(fight: Fight) -> dict[str, SideGroup]:
+    """The groups the next rebuild will find in this fight, by key. A pilot without a corporation is no group."""
+    allies = friendly_groups()
+    groups: dict[str, SideGroup] = {}
+    for p in fight.participants.filter(kind=Participant.Kind.PILOT).select_related("side").order_by("name"):
+        party = make_party(p.key, p.corporation_id, p.corporation_ticker, p.alliance_id, p.alliance_ticker, allies)
+        if party.group.startswith("i:"):
+            continue
+        key, *other_keys = [GROUP_PREFIX + name for name in party.names]
+        group = groups.setdefault(key, SideGroup(key))
+        group.pilots.append(p)
+        group.other_keys.update(other_keys)
+    for group in groups.values():
+        group.other_keys -= set(groups)
+    return groups
+
+
+def _lock_moves(fight: Fight) -> None:
+    """One change of sides at a time: a move of a group replaces those of its pilots, which must not come in between."""
+    Fight.objects.select_for_update().filter(pk=fight.pk).values_list("pk").first()
+
+
+def _forget_moves(fight: Fight, keys: list[str], groups: dict[str, SideGroup]) -> int:
+    """Delete the stored moves of these pilots and groups. A group takes those of its own pilots along."""
+    forget = set(keys)
+    for group in (groups[key] for key in keys if key in groups):
+        forget |= {pilot.key for pilot in group.pilots} | group.other_keys
+    return SideOverride.objects.filter(fight=fight, participant_key__in=forget).delete()[0]
+
+
+def _moved(keys: list[str], groups: dict[str, SideGroup]) -> list[str]:
+    """Who was moved, as the history names them."""
+    return [groups[key].label if key in groups else key.removeprefix("p:") for key in keys]
+
+
 def set_side(fight: Fight, keys: list[str], side: Side | None, user) -> None:
+    """Move pilots, or whole groups by their key, to a side (None = Unknown). The latest choice for a pilot counts:
+    moving a group replaces earlier moves of its pilots, and one of them can still be moved elsewhere afterwards."""
     with transaction.atomic():
-        for key in keys:
+        _lock_moves(fight)
+        groups = side_groups(fight)
+        chosen = [key for key in keys if key in groups]
+        _forget_moves(fight, chosen, groups)
+        covered = {pilot.key for key in chosen for pilot in groups[key].pilots}
+        stored = [key for key in keys if key not in covered]
+        # Under all its names: ESI may put one of its corporations into another alliance by the next rebuild.
+        stored += sorted({name for key in chosen for name in groups[key].other_keys})
+        for key in stored:
             SideOverride.objects.update_or_create(
                 fight=fight, participant_key=key, defaults={"side": side, "user": user}
             )
-        record_change(fight, user, FightChange.Action.SIDE, keys=keys, side=side.name if side else "Unknown")
+        name = side.name if side else "Unknown"
+        record_change(fight, user, FightChange.Action.SIDE, moved=_moved(keys, groups), side=name)
         bump_versions([fight.pk])
     queue_rebuilds([fight.pk], countdown=1)
+
+
+def reset_side(fight: Fight, keys: list[str], user) -> bool:
+    """Undo moves, so that these pilots and groups are guessed again. False when none of them was moved."""
+    with transaction.atomic():
+        _lock_moves(fight)
+        groups = side_groups(fight)
+        # A pilot's own move to where his group was moved too, as the upgrade leaves it, goes back with the group's.
+        moves = dict(SideOverride.objects.filter(fight=fight).values_list("participant_key", "side"))
+        for key in (moves.keys() & groups) - set(keys):
+            bound = {pilot.key for pilot in groups[key].pilots if (pilot.key, moves[key]) in moves.items()}
+            keys = [key for key in keys if key not in bound]
+        if not _forget_moves(fight, keys, groups):
+            return False
+        record_change(fight, user, FightChange.Action.SIDE, moved=_moved(keys, groups), side="guessed again")
+        bump_versions([fight.pk])
+    queue_rebuilds([fight.pk], countdown=1)
+    return True
 
 
 def rename_side(side: Side, name: str, user) -> None:

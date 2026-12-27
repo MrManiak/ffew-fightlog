@@ -5,6 +5,8 @@ from django.db import models
 
 from allianceauth.framework.api.user import get_sentinel_user
 
+from fightlog.parser import UNREADABLE_LABELS
+
 
 class CombatLog(models.Model):
     """One uploaded gamelog file."""
@@ -63,6 +65,11 @@ class CombatLog(models.Model):
 
     def raw_bytes(self) -> bytes:
         return gzip.decompress(bytes(self.raw_gz))
+
+    @property
+    def label_warning(self) -> str:
+        """Shown next to the log when its overview labels didn't tell who did what."""
+        return UNREADABLE_LABELS if UNREADABLE_LABELS in self.warnings else ""
 
     @property
     def uploader(self):

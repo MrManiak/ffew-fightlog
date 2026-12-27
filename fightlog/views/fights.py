@@ -12,6 +12,7 @@ from fightlog import app_settings
 from fightlog.forms import FightSearchForm
 from fightlog.models import DiscordWebhook, Fight, FightRedirect, Participant, Side
 from fightlog.services.analysis import default_side, fight_logs
+from fightlog.services.curation import side_groups
 from fightlog.services.deletion import retention_label
 from fightlog.services.fights import can_curate, can_edit, can_view
 
@@ -172,6 +173,9 @@ def fight_detail(request, fight_id: int):
         ),
         "summary": fight.summary or {},
         "side_choices": sides + [Side(pk=0, name="Unknown")],
+        "side_groups": (
+            sorted(side_groups(fight).values(), key=lambda group: (-len(group.pilots), group.label)) if editable else []
+        ),
         "engagements": fight.engagements.select_related("log").order_by("start_at"),
         "settings": {"analysis_cache": app_settings.FIGHTLOG_ANALYSIS_CACHE_SECONDS},
         "retention": retention_label(),

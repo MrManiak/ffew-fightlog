@@ -10,8 +10,8 @@ from django.utils import timezone
 
 from fightlog import app_settings, tasks
 from fightlog.locks import LockBusy, cache_lock
-from fightlog.models import CombatLog, DiscordWebhook, Engagement, Fight, FightChange
-from fightlog.services import curation, deletion, ingest
+from fightlog.models import CombatLog, DiscordPost, DiscordWebhook, Engagement, Fight, FightChange
+from fightlog.services import curation, deletion, ingest, zkb
 from fightlog.services.fights import can_edit, can_view
 from fightlog.services.rebuild import FightRebuilder
 
@@ -131,6 +131,42 @@ class DeleteAndRestoreTest(DeletionTestCase):
             tasks.link_zkill(fight.pk)
         link.assert_not_called()
 
+    def test_a_zkill_check_in_progress_does_not_undo_a_delete(self):
+        def fetch(*args):
+            # What a curator does while the slow requests run.
+            deletion.delete_fight(Fight.objects.get(pk=self.early.pk), self.user, "oops")
+            Fight.objects.filter(pk=self.early.pk).update(notes="written meanwhile")
+            return []
+
+        with (
+            mock.patch.object(zkb, "_seed_entities", return_value=[("character", 1)]),
+            mock.patch.object(zkb, "fetch_entity_kills", side_effect=fetch),
+        ):
+            zkb.link_fight(Fight.objects.get(pk=self.early.pk))
+        fight = Fight.objects.get(pk=self.early.pk)
+        self.assertEqual((fight.is_deleted, fight.deleted_reason), (True, "oops"))
+        self.assertIsNotNone(fight.purge_after)
+        self.assertEqual(fight.notes, "written meanwhile")
+        self.assertIsNotNone(fight.zkb_checked_at)
+
+    def test_a_merge_does_not_undo_a_delete(self):
+        stale = Fight.objects.get(pk=self.early.pk)  # its copy predates the delete
+        self.delete()
+        merged = curation.merge_fights([stale, self.late])
+        self.assertEqual(merged.pk, self.early.pk)
+        self.assertTrue(Fight.objects.get(pk=self.early.pk).is_deleted)
+
+    def test_a_queued_discord_post_is_not_sent_after_a_delete(self):
+        webhook = DiscordWebhook.objects.create(name="ops", url="https://discord.invalid/1")
+        post = DiscordPost.objects.create(fight=self.early, webhook=webhook, user=self.user)
+        self.delete()
+        with mock.patch("fightlog.services.discord.requests.post") as send, mock.patch.object(tasks, "notify") as told:
+            tasks.post_fight_to_discord(post.pk)
+        send.assert_not_called()
+        post.refresh_from_db()
+        self.assertEqual((post.status, post.error), (DiscordPost.Status.FAILED, "The fight was deleted."))
+        self.assertEqual(told.call_args.args[1], "Discord post failed")
+
 
 class LateUploadTest(DeletionTestCase):
     def test_a_late_log_joins_the_deleted_fight(self):
@@ -167,6 +203,115 @@ class LateUploadTest(DeletionTestCase):
         bridge = self.upload(combat_log("Pilot 007", (EARLY, ENEMY_A), (EARLY, "C[Z](Rifter)")), 90000007)
         self.assertEqual(Fight.objects.count(), 3)
         self.assertTrue(Engagement.objects.get(log=bridge).fight.is_deleted)
+
+    def test_an_observer_log_is_placed_by_time_even_when_its_fight_is_deleted(self):
+        name = FIVE_LOGS[4]
+        log = ingest.accept_upload(self.user, fixture_filename(name), fixture_bytes(name)).log
+        # An unrelated visible fight starts within the merge tolerance after the deleted one.
+        start = self.early.end_at + timedelta(minutes=4)
+        other = Fight.objects.create(title="Other", start_at=start, end_at=start + timedelta(minutes=3))
+        self.delete()
+        ingest.process_log(log)
+        engagement = log.engagements.get()
+        self.assertGreater(start, engagement.end_at)
+        self.assertLess(start, engagement.end_at + timedelta(seconds=120))
+        self.assertEqual(engagement.fight, self.early)
+        other.refresh_from_db()
+        self.assertEqual(other.start_at, start)
+        # When both cover it equally, the visible one gets it.
+        Fight.objects.filter(pk=other.pk).update(start_at=self.early.start_at)
+        log.engagements.all().delete()
+        ingest.process_log(log)
+        self.assertEqual(log.engagements.get().fight, other)
+
+
+class ReparseTest(DeletionTestCase):
+    """A log that is parsed again stays in its deleted fight, even when nothing else is in that fight."""
+
+    ALONE = ("21:30:", "D[W](Rifter)")
+
+    def setUp(self):
+        super().setUp()
+        self.log = self.upload(combat_log("Pilot 007", self.ALONE), 90000007)
+        self.fight = self.delete(Fight.objects.get(engagements__log=self.log))
+
+    def replace(self, *stretches, hits: int = 8) -> ingest.UploadResult:
+        data = combat_log("Pilot 007", *stretches, hits=hits)
+        result = ingest.accept_upload(self.user, "20261025_195145_90000007.txt", data)
+        self.assertEqual(result.status, "replaced")
+        return result
+
+    def test_a_reparse_keeps_the_fight_deleted(self):
+        affected = ingest.process_log(self.log)
+        self.assertEqual(affected, {self.fight.pk})
+        self.assertEqual(self.log.engagements.get().fight, self.fight)
+        self.assertEqual(Fight.objects.count(), 3)
+        self.assertTrue(Fight.objects.get(pk=self.fight.pk).is_deleted)
+
+    def test_a_longer_copy_keeps_the_fight_deleted(self):
+        # The fight goes on in the longer copy, and a new one follows two hours later.
+        result = self.replace(self.ALONE, ("23:50:", ENEMY_B))
+        self.assertEqual(self.log.engagements.get().fight, self.fight)  # until it is processed
+        ingest.process_log(result.log)
+        placed = {f"{e.start_at:%H:%M}": e.fight for e in self.log.engagements.select_related("fight")}
+        self.assertEqual(placed["21:30"], self.fight)
+        self.assertFalse(placed["23:50"].is_deleted)
+        self.assertEqual(Fight.objects.count(), 4)
+
+    def test_the_deleted_fight_grows_with_a_longer_copy(self):
+        ingest.process_log(self.replace(self.ALONE, ("21:31:", self.ALONE[1])).log)
+        self.assertEqual(self.log.engagements.get().fight, self.fight)
+        self.fight.refresh_from_db()
+        self.assertEqual(f"{self.fight.end_at:%H:%M}", "21:31")
+
+    def test_a_deleted_half_of_a_split_stays_deleted_and_the_other_half_visible(self):
+        log = self.upload(combat_log("Pilot 013", ("21:50:", "E[V](Rifter)"), hits=20), 90000013)
+        visible = Fight.objects.get(engagements__log=log)
+        deleted = self.delete(curation.split_fight(visible, visible.start_at + timedelta(seconds=5), self.user))
+        ingest.process_log(log)
+        self.assertEqual(list(log.engagements.values_list("fight", "event_count")), [(visible.pk, 5), (deleted.pk, 15)])
+        self.assertEqual([e.fight.is_deleted for e in log.engagements.all()], [False, True])
+
+    def test_a_purge_during_a_reparse_is_final(self):
+        parse = ingest.parse_log
+
+        def purge_meanwhile(*args):
+            parsed = parse(*args)
+            deletion.purge_fight(fight)
+            return parsed
+
+        for log, fight in ((self.log, self.fight), (self.shared, self.delete())):
+            with mock.patch.object(ingest, "parse_log", side_effect=purge_meanwhile):
+                ingest.process_log(CombatLog.objects.get(pk=log.pk))
+        self.assertFalse(CombatLog.objects.filter(pk=self.log.pk).exists())
+        self.shared.refresh_from_db()
+        self.assertEqual(len(self.shared.purged_ranges), 1)
+        self.assertEqual([f"{e.start_at:%H:%M}" for e in self.shared.engagements.all()], [LATE[:5]])
+        self.assertFalse(Fight.objects.exclude(start_at__hour=22).exists())
+
+    def test_a_purge_before_a_longer_copy_is_processed_is_final(self):
+        result = self.replace(self.ALONE, ("23:50:", ENEMY_B))
+        deletion.purge_fight(self.fight)
+        self.assertEqual(ingest.process_log(result.log), set())
+        self.assertFalse(CombatLog.objects.filter(pk=self.log.pk).exists())
+        self.assertEqual(Fight.objects.count(), 2)
+
+    def test_a_longer_copy_that_comes_in_during_a_parse_is_parsed_too(self):
+        parse = ingest.parse_log
+
+        def replace_meanwhile(*args):
+            parsed = parse(*args)
+            if running.call_count == 1:
+                self.replace(self.ALONE, ("23:50:", ENEMY_B))
+                CombatLog.objects.filter(pk=self.log.pk).update(excluded=True)
+            return parsed
+
+        with mock.patch.object(ingest, "parse_log", side_effect=replace_meanwhile) as running:
+            ingest.process_log(CombatLog.objects.get(pk=self.log.pk))
+        self.log.refresh_from_db()
+        self.assertEqual((self.log.status, self.log.excluded), (CombatLog.Status.PARSED, True))
+        self.assertIn(b"23:50:", self.log.raw_bytes())
+        self.assertEqual([f"{e.start_at:%H:%M}" for e in self.log.engagements.all()], ["21:30", "23:50"])
 
 
 class PurgeTest(DeletionTestCase):

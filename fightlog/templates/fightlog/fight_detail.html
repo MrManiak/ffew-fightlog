@@ -122,7 +122,8 @@
                         <tr data-log-id="{{ log.pk }}" class="{% if log.excluded %}table-secondary{% endif %}">
                             <td><input class="form-check-input log-toggle" type="checkbox" value="{{ log.pk }}" {% if not log.excluded %}checked{% endif %} aria-label="{% translate 'Use this log' %}"></td>
                             <td>{{ log.listener_name }}{% if log.excluded %} <span class="badge text-bg-secondary" title="{{ log.excluded_reason }}">{% translate "excluded" %}</span>{% endif %}
-                                {% if log.warnings %}<span class="badge text-bg-warning" title="{% translate 'Lines the parser did not understand' %}">{{ log.warnings|length }} {% translate "warnings" %}</span>{% endif %}</td>
+                                {% if log.warnings %}<span class="badge text-bg-warning" title="{% translate 'Lines the parser did not understand' %}">{{ log.warnings|length }} {% translate "warnings" %}</span>{% endif %}
+                                {% if log.label_warning %}<div class="small text-warning-emphasis">{{ log.label_warning }} <a href="{% url 'fightlog:help' %}">{% translate "Which labels work?" %}</a></div>{% endif %}</td>
                             <td class="small">{{ log.uploader_names }}</td>
                             <td class="small">{{ log.matched_lines }}/{{ log.combat_lines }}</td>
                             <td class="small {% if log.clock_offset > 2 or log.clock_offset < -2 %}text-danger fw-bold{% endif %}">{{ log.clock_offset }}s</td>
@@ -161,7 +162,7 @@
         </div>
         {% if unknown_actors %}
         <div class="card mb-3">
-            <div class="card-header">{% translate "Unattributed actors" %} <span class="small text-body-secondary">— {% translate "ship-only labels nobody could be matched to" %}</span></div>
+            <div class="card-header">{% translate "Unattributed actors" %} <span class="small text-body-secondary">— {% translate "actions behind ship-only labels that no log could name" %}</span></div>
             <div class="card-body small">
                 {% for actor in unknown_actors %}
                     <div class="d-flex flex-wrap align-items-center gap-2 mb-1">
@@ -212,15 +213,22 @@
             <form method="post" action="{% url 'fightlog:edit' fight.pk 'side' %}" class="col-md-6">
                 {% csrf_token %}
                 <label class="form-label small" for="e-side-keys">{% translate "Move pilots to a side" %}</label>
-                <select id="e-side-keys" class="form-select form-select-sm" name="keys" multiple size="5">
-                    {% for p in pilots %}<option value="{{ p.key }}">{{ p.name }}{% if p.corporation_ticker %} [{{ p.corporation_ticker }}]{% endif %} — {{ p.side.name|default:"Unknown" }}{% if p.side_source == "manual" %} ✎{% endif %}</option>{% endfor %}
+                <select id="e-side-keys" class="form-select form-select-sm" name="keys" multiple size="8" aria-describedby="e-side-help">
+                    {% if side_groups %}<optgroup label="{% translate 'Whole alliance or corporation' %}">
+                        {% for g in side_groups %}<option value="{{ g.key }}">{{ g.label }} — {{ g.side_names }}{% if g.is_moved %} ✎{% endif %}</option>{% endfor %}
+                    </optgroup>{% endif %}
+                    <optgroup label="{% translate 'Single pilots' %}">
+                        {% for p in pilots %}<option value="{{ p.key }}">{{ p.name }}{% if p.corporation_ticker %} [{{ p.corporation_ticker }}]{% endif %} — {{ p.side.name|default:"Unknown" }}{% if p.side_source == "manual" %} ✎{% endif %}</option>{% endfor %}
+                    </optgroup>
                 </select>
                 <div class="input-group input-group-sm mt-1">
                     <select class="form-select" name="side" aria-label="{% translate 'Side' %}">
                         {% for s in sides %}<option value="{{ s.pk }}">{{ s.name }}</option>{% endfor %}<option value="0">{% translate "Unknown" %}</option>
+                        <option value="auto">{% translate "Undo the move (guess again)" %}</option>
                     </select>
                     <button class="btn btn-outline-secondary">{% translate "Move" %}</button>
                 </div>
+                <div class="form-text small mt-1" id="e-side-help">{% translate "A single pilot moves alone. A whole alliance or corporation includes its pilots who only show up in later uploads. ✎ marks who was moved by hand." %}</div>
             </form>
             <div class="col-md-6">
                 {% for s in sides %}

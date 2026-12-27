@@ -115,7 +115,7 @@ def main() -> int:
         n_logs = boxes.count()
         first_id = boxes.first.get_attribute("value")
         boxes.first.uncheck()
-        page.wait_for_function(f"!new URLSearchParams(location.search).get('logs').split(',').includes('{first_id}')")
+        page.wait_for_function(f"new URLSearchParams(location.search).get('logs_off') === '{first_id}'")
         page.wait_for_function(f"document.getElementById('analysis-status').textContent.includes('{n_logs - 1} logs')")
         check("W7 unticking a log updates the URL and the analysis", True, page.url.split("?", 1)[1][:60])
         boxes.first.check()
