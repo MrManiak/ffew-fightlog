@@ -94,7 +94,7 @@ class DeleteAndRestoreTest(DeletionTestCase):
         fight = self.delete(reason="oops")
         with (
             mock.patch.object(app_settings, "FIGHTLOG_ZKB_ENABLED", True),
-            mock.patch("fightlog.tasks.link_zkill.apply_async") as link,
+            mock.patch("fightlog.tasks.link_old_fights.apply_async") as link,
             self.captureOnCommitCallbacks(execute=True),
         ):
             self.assertTrue(deletion.restore_fight(fight, self.user))

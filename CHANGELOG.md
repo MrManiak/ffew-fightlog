@@ -6,12 +6,12 @@ Entries say when the **parser** changed. After upgrading to such a version, run 
 
 ## [Unreleased]
 
-The parser changed (version 2). After upgrading, run `python manage.py migrate` and then `python manage.py fightlog_reparse`, which also rebuilds the fights. This version has three database migrations.
+The parser changed (version 2). After upgrading, run `python manage.py fightlog_reparse`, which also rebuilds the fights. This version has three database migrations. On Docker, run them before you start the new version: [install.md](docs/install.md#upgrading) has the steps in the right order now.
 
 What to expect after the re-parse:
 
 - Numbers of existing fights can change, because most of the fixes below take effect when a fight is rebuilt.
-- Each fight is checked on zKillboard once more, after all other background tasks. The requests are spaced by `FIGHTLOG_ZKB_REQUEST_DELAY_MS`, so allow about 15 seconds per fight, or more than an hour for 300 fights.
+- Each fight is checked on zKillboard once more. Fights that ended over a day ago are checked one at a time, the latest first, and after each one all other background tasks go first. The requests are spaced by `FIGHTLOG_ZKB_REQUEST_DELAY_MS`, so allow about 15 seconds per fight, or more than an hour for 300 fights.
 - Moving one pilot to another side used to move their whole alliance or corporation. Where it did, the group stays on that side and is now shown as moved. A curator can undo that for the whole group.
 
 ### Added
@@ -62,6 +62,7 @@ What to expect after the re-parse:
 - On *My logs*, declining the "Delete this log for everyone?" confirmation left that log's *Delete* button dead until the page was reloaded.
 - Notes saved while a fight was being rebuilt or checked on zKillboard could be lost when that finished. Both now save only what they compute.
 - A longer copy of a log, or an exclusion, that came in while that log was being parsed was undone when the parse finished.
+- When two background tasks wrote to MariaDB at the same moment, one of them could fail: an uploaded log was then marked as failed, or a fight kept showing old numbers until its next change. The task now tries again.
 - Lines switched off in the timeline's legend came back on whenever the chart was redrawn: on zooming, changing the perspective or bucket size, or toggling a log. They now stay off until switched back on or the page is reloaded.
 
 ## [0.2.0] - 2026-10-26

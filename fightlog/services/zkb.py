@@ -37,6 +37,7 @@ USER_AGENT = f"ffew-fightlog/{__version__} (+{__url__})"
 LAST_REQUEST_KEY = "fightlog-zkb-last-request"
 RETRY_AT_KEY = "fightlog-zkb-retry-at"
 CHECKING = "checking"  # the coverage while a check runs
+MAX_FAILURES = 5  # after this many failed checks an old fight is left alone for a day
 PAGE_SIZE = 200
 MAX_PAGES = 5
 CORE_BEFORE = timedelta(minutes=2)
@@ -222,7 +223,10 @@ def coverage(fight: Fight) -> str:
 
     Not of its pilots: the kills a check links add some, so every check would ask for another one.
     """
-    spans = fight.engagements.values_list("log_id", "start_at", "end_at")
+    return _fingerprint(fight.engagements.values_list("log_id", "start_at", "end_at"))
+
+
+def _fingerprint(spans) -> str:
     rows = sorted([log_id, int(start.timestamp()), int(end.timestamp())] for log_id, start, end in spans)
     return hashlib.sha1(json.dumps(rows).encode()).hexdigest()
 
@@ -233,6 +237,38 @@ def is_covered(fight: Fight, since: datetime | None = None) -> bool:
     if since:
         checked = checked.filter(zkb_checked_at__gt=since)
     return checked.exists()
+
+
+def _failures_key(fight_id: int) -> str:
+    return f"fightlog-zkb-failures-{fight_id}"
+
+
+def note_failure(fight: Fight) -> None:
+    """A check failed: next_old_fight puts this fight behind the others, and leaves it out after MAX_FAILURES."""
+    key = _failures_key(fight.pk)
+    cache.set(key, cache.get(key, 0) + 1, 86400)
+
+
+def next_old_fight(ended_before: datetime, checked_before: datetime) -> Fight | None:
+    """The next fight that ended before a time and has logs that no finished check went by.
+
+    Fights that were never checked come first, because somebody has just uploaded those. Then the
+    latest. A fight that is due for a rebuild is left out: the rebuild asks for the check again.
+    """
+    fights = Fight.objects.filter(
+        deleted_at__isnull=True, end_at__lt=ended_before, built_version__gte=F("data_version")
+    ).exclude(zkb_checked_at__gte=checked_before)
+    spans = defaultdict(list)
+    rows = Engagement.objects.filter(fight__in=fights.values("pk")).values_list("fight", "log_id", "start_at", "end_at")
+    for fight_id, *span in rows:
+        spans[fight_id].append(span)
+    failures = cache.get_many([_failures_key(pk) for pk in spans])
+    waiting = []
+    for pk, covered, checked_at, end_at in fights.values_list("pk", "zkb_coverage", "zkb_checked_at", "end_at"):
+        failed = failures.get(_failures_key(pk), 0)
+        if pk in spans and failed < MAX_FAILURES and (checked_at is None or covered != _fingerprint(spans[pk])):
+            waiting.append((failed, checked_at is not None, -end_at.timestamp(), pk))
+    return Fight.objects.filter(pk=min(waiting)[-1]).first() if waiting else None
 
 
 def _coverage_at_start(fight: Fight) -> str:

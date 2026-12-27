@@ -61,16 +61,15 @@ def delete_fight(fight: Fight, user, reason: str = "") -> bool:
 
 def restore_fight(fight: Fight, user) -> bool:
     """Bring a deleted fight back as it was. False when it wasn't deleted."""
-    state = {"deleted_at": None, "deleted_by": None, "deleted_reason": "", "purge_after": None}
+    # zKillboard checks are skipped while a fight is deleted: without its coverage it gets one now.
+    state = {"deleted_at": None, "deleted_by": None, "deleted_reason": "", "purge_after": None, "zkb_coverage": ""}
     with transaction.atomic():
         if not Fight.objects.filter(pk=fight.pk, deleted_at__isnull=False).update(**state):
             return False
         record_change(fight, user, FightChange.Action.RESTORE, curates=False)
-        if app_settings.FIGHTLOG_ZKB_ENABLED:
-            # zKillboard checks are skipped while a fight is deleted.
-            from fightlog.tasks import link_zkill
+        from fightlog.tasks import queue_check
 
-            transaction.on_commit(lambda: link_zkill.apply_async(args=[fight.pk, 0], countdown=5, priority=6))
+        transaction.on_commit(lambda: queue_check(fight))
     for name, value in state.items():
         setattr(fight, name, value)
     return True
