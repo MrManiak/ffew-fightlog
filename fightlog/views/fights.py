@@ -169,7 +169,7 @@ def fight_detail(request, fight_id: int):
         raise Http404("No such fight")
     logs = fight_logs(fight)
     for log in logs:
-        uploads = log.uploads.select_related("user__profile__main_character")
+        uploads = log.uploads.order_by("uploaded_at", "pk").select_related("user__profile__main_character")
         log.uploader_names = ", ".join(_uploader_name(upload.user) for upload in uploads)
     sides = list(fight.sides.all())
     participants = list(

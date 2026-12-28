@@ -5,6 +5,7 @@ from unittest import mock
 
 from django.contrib.auth.models import Permission, User
 from django.core.management import call_command
+from django.db.models import F
 from django.test import TestCase, TransactionTestCase
 from django.urls import reverse
 from django.utils import timezone
@@ -651,6 +652,13 @@ class DeletedAccountTest(DeletionTestCase):
     def test_two_uploaders_of_a_log_deleted_together(self):
         User.objects.filter(pk__in=[user.pk for user in self.others]).delete()
         self.assert_all_still_works()
+
+    def test_uploaders_are_listed_in_the_order_they_uploaded(self):
+        """MariaDB lists them by account when nothing else is asked for, deleted ones first."""
+        last = CombatLogUpload.objects.filter(log=self.single, user=self.others[1])
+        last.update(uploaded_at=F("uploaded_at") - timedelta(hours=1))
+        self.client.force_login(self.user)
+        self.assertContains(self.client.get(self.early.get_absolute_url()), "fc1 main, Pilot 001, fc0 main")
 
     def test_the_uploader_of_record_is_the_first_one_left(self):
         self.assertEqual(self.single.uploader, self.user)
