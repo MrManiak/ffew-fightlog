@@ -797,6 +797,39 @@ class AggregateTest(TestCase):
         self.assertTrue(breakdown["ewar_by"])
         self.assertEqual(breakdown["damaged_by"][0]["name"], "Foe")
 
+    def test_drilldown_from_a_perspective(self):
+        self.participants["__log:2"] = {"key": "p:us", "party": False}
+
+        def times(perspective, logs=frozenset({1, 2}), **kwargs):
+            found = drilldown(self.store, self.participants, logs, 0, 999, perspective=perspective, **kwargs)
+            self.assertEqual(found["total"], len(found["events"]))
+            return [e["t"] for e in found["events"]]
+
+        self.assertEqual(times(Perspective("side", "20")), [100, 101, 102, 106, 107, 108, 109])
+        # The unknown Loki was Mate.
+        self.assertEqual(times(Perspective("pilot", "p:mate")), [103, 104, 105, 108])
+        self.assertEqual(times(Perspective("pilot", "p:mate"), logs={1}), [103, 104])
+        # A log lists its own copy of an event, and not what its listener only watched.
+        self.assertEqual(times(Perspective("log", "2")), [105, 112])
+        self.assertEqual(times(Perspective("log", "2"), logs={1}), [])
+        # Nobody, as in the chart.
+        for nobody in (Perspective("log", "3"), Perspective("log", "x"), Perspective("side", "None")):
+            self.assertEqual(times(nobody), [])
+        # A pilot's own list doesn't depend on it.
+        self.assertEqual(times(Perspective("log", "2"), key="p:foe"), times(None, key="p:foe"))
+
+    def test_drilldown_lists_an_event_in_the_bucket_of_its_first_copy(self):
+        """The shot at 100 is at 112 in the other log. The timeline counts it once, so only one bucket lists it."""
+
+        def times(logs, start, end, **kwargs):
+            return [e["t"] for e in drilldown(self.store, self.participants, logs, start, end, **kwargs)["events"]]
+
+        self.assertEqual(times({1, 2}, 110, 119), [110, 111, 113])
+        self.assertEqual(times({1, 2}, 100, 100), [100])
+        self.assertEqual(times({2}, 110, 119), [112])
+        # In a window without the first copy the other one counts.
+        self.assertEqual(times({1, 2}, 110, 119, window=(106, 112)), [110, 111, 112])
+
     def test_damage_from_the_own_side_is_a_figure_of_its_own(self):
         result = aggregate(self.store, self.participants, {1, 2}, Perspective("pilot", "p:mate"), 10)
         # Seen from Mate it came in, seen from Us it went out. The chart has one line for both.

@@ -6,7 +6,7 @@ from datetime import datetime, timedelta
 from fightlog import app_settings
 from fightlog.models import CombatLog, Engagement, Fight
 
-from .fights import bump_versions, is_kept_when_empty
+from .fights import bump_versions, is_kept_when_empty, long_break
 
 
 def _fight_keys(fight: Fight) -> set[str]:
@@ -21,6 +21,16 @@ def _overlap(fight: Fight, engagement) -> float:
     lo = max(fight.start_at, engagement.start_at)
     hi = min(fight.end_at, engagement.end_at)
     return (hi - lo).total_seconds()
+
+
+def _has_log_near(fight: Fight, engagement, reach: timedelta) -> bool:
+    """Whether a log of the fight is within ``reach`` of an engagement. A merge can join fights that are hours apart.
+
+    A fight without logs has only its start and end to go by.
+    """
+    logs = fight.engagements.all()
+    near = logs.filter(start_at__lte=engagement.end_at + reach, end_at__gte=engagement.start_at - reach)
+    return near.exists() or not logs.exists()
 
 
 def _sharing(fights: list[Fight], keys: set[str], listener_key: str) -> list[tuple[int, Fight]]:
@@ -41,20 +51,25 @@ def _qualifying(nearby: list[Fight], engagement, listener_key: str, before=()) -
     without this log, a fight may have no pilots left to be recognised by.
     """
     keys = set(engagement.actor_keys or [])
-    qualifying = _sharing([f for f in nearby if not f.is_deleted], keys, listener_key)
+    tolerance = timedelta(seconds=app_settings.FIGHTLOG_MERGE_TOLERANCE_SECONDS)
+    # A merged fight can have a break at this time. It comes after the fights that have a log then.
+    close = [f for f in nearby if _has_log_near(f, engagement, tolerance)]
+    qualifying = _sharing([f for f in close if not f.is_deleted], keys, listener_key)
     found = {f.pk for _, f in qualifying}
     qualifying += [(0, f) for f in before if f.pk not in found]
+    qualifying = qualifying or _sharing([f for f in nearby if not f.is_deleted], keys, listener_key)
     if qualifying:
         return qualifying
     # A late log of a deleted fight joins it: it stays hidden and shares its fate.
     # Deleted fights are never merged, and never win over a visible fight with the same pilots.
-    late = _sharing([f for f in nearby if f.is_deleted], keys, listener_key)
+    late = _sharing([f for f in close if f.is_deleted], keys, listener_key)
+    late = late or _sharing([f for f in nearby if f.is_deleted], keys, listener_key)
     if late:
         return [max(late, key=lambda sf: (sf[0], -sf[1].pk))]
     if nearby and not keys - {listener_key}:
         # An observer log (only third-party tackle, no named pilots): join the fight it shares the
         # most time with. Only time places it, so a deleted fight counts like any other here.
-        return [(0, max(nearby, key=lambda f: (_overlap(f, engagement), not f.is_deleted)))]
+        return [(0, max(close or nearby, key=lambda f: (_overlap(f, engagement), not f.is_deleted)))]
     return []
 
 
@@ -120,11 +135,11 @@ def assign_log_engagements(log: CombatLog, homes: dict[int, Home] | None = None)
         if before and home.stays:
             qualifying = [(0, before[0])]
         else:
-            nearby = list(  # already within the merge tolerance
-                Fight.objects.filter(
-                    start_at__lte=engagement.end_at + tolerance, end_at__gte=engagement.start_at - tolerance
-                )
+            fights = Fight.objects.filter(  # already within the merge tolerance
+                start_at__lte=engagement.end_at + tolerance, end_at__gte=engagement.start_at - tolerance
             )
+            # In a long break of a merged fight, something else was going on.
+            nearby = [fight for fight in fights if _has_log_near(fight, engagement, long_break())]
             qualifying = _qualifying(nearby, engagement, listener_key, before)
         if not qualifying:
             fight = Fight.objects.create(

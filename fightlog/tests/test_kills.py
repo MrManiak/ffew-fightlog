@@ -775,6 +775,62 @@ class KillOwnerTest(KillsTestCase):
         self.assertEqual(self.times(merged), early + late)
         self.assertEqual(self.lost(merged)[0], 6)
 
+    def test_a_long_break_is_not_part_of_the_fight(self):
+        """Fights hours apart were merged. What the same pilots did in between isn't in any log of this fight."""
+        fight = self.one_fight("17:10", "20:10")
+        self.link(
+            fight,
+            t1712=CORE,
+            t1720=RELATED,  # shortly after the first stretch
+            t1830=CORE,
+            t1900=RELATED,
+            t2005=CORE,  # shortly before the second one
+            t201004=CORE,
+        )
+        self.rebuild(fight)
+        self.assertEqual(self.times(fight, CORE), ["17:12:00", "20:10:04"])
+        self.assertEqual(self.times(fight, RELATED), ["17:20:00", "20:05:00"])
+        # A new check goes by the same rule.
+        times = ("17:12", "17:20", "18:30", "19:00", "20:05", "20:10:04")
+        everything = [killmail(number, clock, 2, 1) for number, clock in enumerate(times, start=1)]
+        fight.fight_killmails.all().delete()
+        with offline(), mock.patch.object(zkb, "zkb_get", lambda path: everything):
+            zkb.link_fight(fight, now=at("22:30"))
+        self.assertEqual(self.times(fight, CORE), ["17:12:00", "20:10:04"])
+        self.assertEqual(self.times(fight, RELATED), ["17:20:00", "20:05:00"])
+
+    def test_a_long_break_after_a_stretch_shorter_than_the_clock_offset(self):
+        """The fight's start is then after its first stretch, and its end before the last one."""
+        fight = self.one_fight("17:10", "20:10")
+        self.rebuild(fight)
+        Fight.objects.filter(pk=fight.pk).update(start_at=at("17:10:09"), end_at=at("20:09:59"))
+        fight.refresh_from_db()
+        everything = [
+            killmail(1, "17:10:03", 2, 1),
+            killmail(2, "20:10:04", 2, 1),
+            *[killmail(n, f"18:3{n}", 2, 1, system=OTHER_HOLE) for n in range(3, 7)],
+        ]
+        with offline(), mock.patch.object(zkb, "zkb_get", lambda path: everything):
+            zkb.link_fight(fight, now=at("22:30"))
+        self.assertEqual(self.times(fight, CORE), ["17:10:03", "20:10:04"])
+        fight.refresh_from_db()
+        self.assertEqual(fight.system_id, HOLE)
+
+    def test_a_short_break_is_part_of_the_fight(self):
+        fight = self.one_fight("20:10", "20:35")
+        self.link(fight, t2022=CORE)
+        self.rebuild(fight)
+        self.assertEqual(self.times(fight, CORE), ["20:22:00"])
+
+    def test_a_setting_that_joins_logs_further_apart(self):
+        with mock.patch.object(app_settings, "FIGHTLOG_MERGE_TOLERANCE_SECONDS", 3600):
+            self.log(1, "17:10")
+            self.log(6, "17:50")
+            fight = Fight.objects.get()
+            self.link(fight, t1730=CORE)
+            self.rebuild(fight)
+            self.assertEqual(self.times(fight, CORE), ["17:30:00"])
+
     def test_halves_without_a_common_log_share_no_kill(self):
         self.log(1, "20:10")
         self.log(6, "20:11", "20:14")

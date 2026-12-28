@@ -3,8 +3,6 @@ import gzip
 from django.conf import settings
 from django.db import models
 
-from allianceauth.framework.api.user import get_sentinel_user
-
 from fightlog.parser import UNREADABLE_LABELS
 
 
@@ -67,15 +65,21 @@ class CombatLog(models.Model):
 
     @property
     def uploader(self):
-        first = self.uploads.order_by("uploaded_at", "pk").select_related("user").first()
+        """The first uploader who still has an account."""
+        first = self.uploads.exclude(user=None).order_by("uploaded_at", "pk").select_related("user").first()
         return first.user if first else None
 
 
 class CombatLogUpload(models.Model):
-    """Who uploaded a log. Identical re-uploads add a row instead of a duplicate log."""
+    """Who uploaded a log. Identical re-uploads add a row instead of a duplicate log.
+
+    ``user`` is empty once the account is deleted. One log can have several such rows.
+    """
 
     log = models.ForeignKey(CombatLog, on_delete=models.CASCADE, related_name="uploads")
-    user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET(get_sentinel_user), related_name="+")
+    user = models.ForeignKey(
+        settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.SET_NULL, related_name="+"
+    )
     uploaded_at = models.DateTimeField(auto_now_add=True)
     original_filename = models.CharField(max_length=255, blank=True)
 

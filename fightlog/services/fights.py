@@ -1,9 +1,19 @@
 """Small fight helpers shared by ingest, clustering, curation and tasks."""
 
+from datetime import timedelta
+
 from django.db import transaction
 from django.db.models import F
 
-from fightlog.models import Fight, FightChange
+from fightlog import app_settings
+from fightlog.models import Engagement, Fight, FightChange
+
+LONG_BREAK = timedelta(minutes=30)
+
+
+def long_break() -> timedelta:
+    """Without any log for longer than this, a fight is not going on. The setting may join logs further apart."""
+    return max(LONG_BREAK, timedelta(seconds=app_settings.FIGHTLOG_MERGE_TOLERANCE_SECONDS))
 
 
 def bump_versions(fight_ids) -> None:
@@ -50,6 +60,14 @@ def can_edit(user, fight: Fight) -> bool:
     if user.has_perm("fightlog.curate_fights"):
         return True
     return fight.engagements.filter(log__uploads__user=user).exists()
+
+
+def editable_fights(user):
+    """The fights that ``can_edit`` lets a user with basic access edit."""
+    fights = Fight.objects.filter(deleted_at__isnull=True)
+    if user.has_perm("fightlog.curate_fights"):
+        return fights
+    return fights.filter(pk__in=Engagement.objects.filter(log__uploads__user=user).values("fight"))
 
 
 def is_kept_when_empty(fight: Fight) -> bool:

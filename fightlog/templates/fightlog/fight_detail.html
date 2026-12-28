@@ -57,7 +57,10 @@
             </div>
         </div>
         {% if not fight.is_built %}
-            <div class="alert alert-warning py-1 mt-2 mb-0 small" id="build-banner">{% translate "This fight is being rebuilt with new data. The page refreshes when it's ready." %}</div>
+            <div class="alert alert-warning py-1 mt-2 mb-0 small" id="build-banner" role="status">
+                <span id="build-waiting">{% translate "This fight is being rebuilt with new data. The page refreshes when it's ready." %}</span>
+                <span id="build-ready" hidden>{% translate "New data is ready." %} <button type="button" class="btn btn-sm btn-warning py-0 ms-1" id="build-reload">{% translate "Reload the page" %}</button></span>
+            </div>
         {% endif %}
         {% if summary.lookups_missing_since %}
             <div class="alert alert-warning py-1 mt-2 mb-0 small" id="lookups-banner">{% translate "EVE's API (ESI) didn't answer all our questions about this fight. Corporations, alliances, sides and kills can be missing or wrong. We ask again by ourselves." %}</div>
@@ -163,9 +166,9 @@
                 {% endfor %}
             </div>
         </div>
-        {% if unknown_actors %}
+        {% if unknown_actors or manual_attributions %}
         <div class="card mb-3">
-            <div class="card-header">{% translate "Unattributed actors" %} <span class="small text-body-secondary">— {% translate "actions behind ship-only labels that no log could name" %}</span></div>
+            <div class="card-header">{% if unknown_actors %}{% translate "Unattributed actors" %} <span class="small text-body-secondary">— {% translate "actions behind ship-only labels that no log could name" %}</span>{% else %}{% translate "Attributed by hand" %}{% endif %}</div>
             <div class="card-body small">
                 {% for actor in unknown_actors %}
                     <div class="d-flex flex-wrap align-items-center gap-2 mb-1">
@@ -177,6 +180,20 @@
                                 {% for p in pilots %}<option value="{{ p.key }}">{{ p.name }}</option>{% endfor %}
                             </select>
                             <button class="btn btn-sm btn-outline-secondary" type="submit">{% translate "Attribute" %}</button>
+                        </form>
+                        {% endif %}
+                    </div>
+                {% endfor %}
+                {% if manual_attributions and unknown_actors %}
+                <div class="fw-bold mb-1 mt-3">{% translate "Attributed by hand" %}</div>
+                {% endif %}
+                {% for a in manual_attributions %}
+                    <div class="d-flex flex-wrap align-items-center gap-2 mb-1">
+                        <span>{{ a.actor }} → {{ a.pilot }}{% if a.is_idle %} <span class="text-body-secondary" title="{% translate 'The pilot or the log is not in this fight now. It counts again when both are.' %}">({% translate "no effect now" %})</span>{% endif %}</span>
+                        {% if can_edit %}
+                        <form method="post" action="{% url 'fightlog:edit' fight.pk 'attribute' %}">
+                            {% csrf_token %}<input type="hidden" name="actor" value="{{ a.key }}"><input type="hidden" name="pilot" value="auto">
+                            <button class="btn btn-sm btn-outline-secondary" type="submit">{% translate "Undo" %}</button>
                         </form>
                         {% endif %}
                     </div>
@@ -200,7 +217,8 @@
             <form method="post" action="{% url 'fightlog:edit' fight.pk 'system' %}" class="col-md-3">
                 {% csrf_token %}
                 <label class="form-label small" for="e-system">{% translate "System" %}</label>
-                <div class="input-group input-group-sm"><input id="e-system" class="form-control" name="system" value="{{ fight.system.name|default:'' }}"><button class="btn btn-outline-secondary">{% translate "Set" %}</button></div>
+                <div class="input-group input-group-sm"><input id="e-system" class="form-control" name="system" value="{{ fight.system.name|default:'' }}" aria-describedby="e-system-help"><button class="btn btn-outline-secondary">{% translate "Set" %}</button></div>
+                <div class="form-text small mt-1" id="e-system-help">{% translate "Leave it empty to have it found automatically." %}</div>
             </form>
             <form method="post" action="{% url 'fightlog:edit' fight.pk 'tags' %}" class="col-md-3">
                 {% csrf_token %}
@@ -244,19 +262,24 @@
                     {% csrf_token %}
                     <input class="form-control" name="at" placeholder="YYYY-MM-DD HH:MM:SS (EVE)" aria-label="{% translate 'Split time' %}"><button class="btn btn-outline-secondary">{% translate "Split here" %}</button>
                 </form>
-                {% if other_fights %}
                 <form method="post" action="{% url 'fightlog:edit' fight.pk 'merge' %}" class="input-group input-group-sm mb-1">
                     {% csrf_token %}
-                    <select class="form-select" name="other" aria-label="{% translate 'Fight to merge' %}">{% for f in other_fights %}<option value="{{ f.pk }}">#{{ f.pk }} {{ f.title }}</option>{% endfor %}</select>
+                    {% if other_fights %}<select class="form-select" name="other" aria-label="{% translate 'Fight to merge' %}"><option value="">{% translate "Pick a fight" %}</option>{% for f in other_fights %}<option value="{{ f.pk }}">#{{ f.pk }} {{ f.title }} ({{ f.start_at|date:"Y-m-d H:i" }}–{{ f.end_at|date:"H:i" }})</option>{% endfor %}</select>{% endif %}
+                    <input class="form-control" name="number" inputmode="numeric" placeholder="{% if other_fights %}{% translate 'or its number' %}{% else %}{% translate 'Fight number' %}{% endif %}" aria-label="{% translate 'Number of the fight to merge' %}"{% if other_fights %} style="max-width: 9rem"{% endif %}>
                     <button class="btn btn-outline-secondary">{% translate "Merge" %}</button>
                 </form>
-                <form method="post" action="{% url 'fightlog:edit' fight.pk 'move' %}" class="input-group input-group-sm">
+                {% if engagements %}
+                <form method="post" action="{% url 'fightlog:edit' fight.pk 'move' %}">
                     {% csrf_token %}
-                    <select class="form-select" name="engagement" aria-label="{% translate 'Engagement' %}">{% for e in engagements %}<option value="{{ e.pk }}">{{ e.log.listener_name }} {{ e.start_at|date:"H:i" }}–{{ e.end_at|date:"H:i" }}</option>{% endfor %}</select>
-                    <select class="form-select" name="target" aria-label="{% translate 'Target fight' %}">{% for f in other_fights %}<option value="{{ f.pk }}">#{{ f.pk }}</option>{% endfor %}</select>
-                    <button class="btn btn-outline-secondary">{% translate "Move" %}</button>
+                    <select class="form-select form-select-sm mb-1" name="engagement" aria-label="{% translate 'Engagement' %}">{% for e in engagements %}<option value="{{ e.pk }}">{{ e.log.listener_name }} {{ e.start_at|date:"H:i" }}–{{ e.end_at|date:"H:i" }}</option>{% endfor %}</select>
+                    <div class="input-group input-group-sm">
+                        {% if other_fights %}<select class="form-select" name="target" aria-label="{% translate 'Target fight' %}"><option value="">{% translate "Pick a fight" %}</option>{% for f in other_fights %}<option value="{{ f.pk }}">#{{ f.pk }} {{ f.title }} ({{ f.start_at|date:"Y-m-d H:i" }}–{{ f.end_at|date:"H:i" }})</option>{% endfor %}</select>{% endif %}
+                        <input class="form-control" name="number" inputmode="numeric" placeholder="{% if other_fights %}{% translate 'or its number' %}{% else %}{% translate 'Fight number' %}{% endif %}" aria-label="{% translate 'Number of the target fight' %}"{% if other_fights %} style="max-width: 9rem"{% endif %}>
+                        <button class="btn btn-outline-secondary">{% translate "Move" %}</button>
+                    </div>
                 </form>
                 {% endif %}
+                <div class="form-text small mt-1">{% if other_fights %}{% translate "The lists have the nearest fights within 6 hours that you may edit, and the other half of a split. Any other fight up to a day away can be given by its number, which wins over the list." %}{% else %}{% translate "There is no fight within 6 hours that you may edit. Any other one up to a day away can be given by its number." %}{% endif %}</div>
             </div>
         </div>
     </div>

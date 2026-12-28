@@ -6,7 +6,7 @@ Entries say when the **parser** changed. After upgrading to such a version, run 
 
 ## [Unreleased]
 
-The parser changed (version 3). After upgrading, run `python manage.py fightlog_reparse`, which also rebuilds the fights. This version has two database migrations. On Docker, run them before you start the new version, in the order given in [install.md](docs/install.md#upgrading).
+The parser changed (version 3). After upgrading, run `python manage.py fightlog_reparse`, which also rebuilds the fights. This version has three database migrations. On Docker, run them before you start the new version, in the order given in [install.md](docs/install.md#upgrading).
 
 Numbers of existing fights can change with the re-parse, because most of the fixes below take effect then.
 
@@ -15,6 +15,7 @@ Numbers of existing fights can change with the re-parse, because most of the fix
 - **Excluding a log for everyone counts only in the fight where you do it.** It used to remove the log from every other fight it was in too, also from fights you may not edit. Logs that are excluded today stay excluded in all their fights. Merging fights keeps their exclusions, and so do both halves of a split.
 - Fights can no longer be deleted in the Django admin, which left their logs behind without a fight. Use the fight's page or the fight list.
 - The daily `purge_expired_logs` task now also picks up what a crash or an outage left undone: logs that never finished parsing, and fights that were still *being rebuilt*. The beat entry stays as it is.
+- *Min. pilots* in the fight list counts every pilot of the fight, also when you search for a pilot, ship or alliance at the same time. It used to count only the pilots that matched the search.
 - `fightlog_reparse --sync` and `fightlog_rebuild --sync` carry on when a log or fight fails, name it, and end with an error. Before, they stopped at the first one, and `fightlog_reparse` left the fights it had already touched unbuilt.
 
 ### Fixed
@@ -28,12 +29,24 @@ Numbers of existing fights can change with the re-parse, because most of the fix
   - When two people edited the same fight at the same moment, one of them could get a server error, and the edit was lost. This happened on MariaDB and MySQL when assigning a ship to a pilot, moving a log to another fight, deleting a log or merging fights.
   - When two people split a fight at the same time and place, both got a new fight with the same events in it.
   - A title or notes that somebody saved while the fight was being merged could be replaced by the old ones.
+  - A pilot attributed to an *Unknown* ship by hand couldn't be taken back. The fight page lists these now, below the unattributed actors, each with an *Undo* button.
+  - A system set by hand couldn't be taken back either. Emptying the *System* field now makes it automatic again.
+  - Merge and move only offered fights that overlap in time, so most splits couldn't be undone. They now offer the fights within 6 hours, the nearest first, and always the other half of a split. Any other fight up to a day away can be given by its number.
+  - A merge or move that isn't possible says why on the fight page, instead of showing an error page.
+  - A fight merged from two that are hours apart took in what happened in between: logs uploaded later for that time, and the kills and losses of its pilots. More than 30 minutes without any log now count as a break that isn't part of the fight.
 - **Reading logs**
   - Shots that missed a pilot whom the shooter never hit were not counted, so the hit % was too high. They count now if any log of the fight shows who that pilot is.
   - A miss no longer counts as a sighting of the ship the pilot was last seen in. Pilots were shown in a pod or a new ship before they were in it.
   - Shot wrecks and containers were listed as pilots, and shooting them could even make a fight.
   - Reps, cap, neuts, jams and tackle by pilots in ships newer than the bundled type catalog were lost. They now count when the log shows who the pilot is, and the log gets a warning for each ship type that is missing from the catalog.
 - **Uploading and processing**
+  - A log with only damage lines was refused as *not an English client log*.
+  - A log that the game was still writing to could fail with *Failed to fetch*, or drop out of the list without a word. Each file is now read once, the newest first, and exactly what was read is sent.
+  - Files outside the chosen dates were skipped without saying so, and picking them again after changing the dates did nothing. The page now says how many files it skipped and why.
+  - The page checked on every waiting log every 2 seconds, and gave up without a word. It now checks on all of them together, less and less often, and after 15 minutes without news it points to *My logs*.
+  - An upload that the web server refused, for example because the file is too large for it, was counted as uploaded.
+  - Everyone could look up the state of anybody's log by its number, also of logs without PvP. Now only its uploaders, the owner of the character and curators can.
+  - The same log uploaded twice at the same moment could give a server error.
   - A log that failed, or never finished processing, stayed that way: uploading it again only answered *You already uploaded this log.* It now goes back into the queue.
   - When the database was away for a moment, or the server was very busy, a log was marked as failed, or a fight kept saying that it is being rebuilt. Both are now tried again for several minutes.
   - A failed log shows a plain message instead of a technical one. The details are in the server log.
@@ -46,6 +59,17 @@ Numbers of existing fights can change with the re-parse, because most of the fix
 - **Who did what**
   - When a pilot logged in again during a fight and uploaded both logs, part of what they did was counted twice.
   - Reps and ewar from the time between a pilot's two logs could be credited to somebody else, as if the pilot's log had covered that time.
+- **Fight page**
+  - On dark themes, the chart's text was hard to read and two of its lines nearly disappeared.
+  - After answering *Cancel* to *Exclude for everyone* or to posting to Discord again, the button did nothing until the page was reloaded.
+  - When a rebuild finished, the page reloaded and dropped what you were typing. It now offers to reload when something would be lost.
+  - Clicking the chart listed everyone's events, not those of the chosen pilot, side or log. A list that is cut off now says so.
+- **Fight list and My logs**
+  - A search with several filters could take most of a minute when there were many large fights.
+  - Searching for a corporation or alliance found it by ticker only, not by name.
+  - *My logs* showed the newest 500 logs only and didn't say so. It has pages now, with the total number, and deleting a log brings you back to the same page.
+- **Deleted accounts**
+  - Auth couldn't delete an account that had uploaded the same log as an account deleted before. The fight page now names the uploaders whose account is gone *deleted user*.
 - **Numbers on the fight page**
   - Damage that pilots took from their own side was nowhere to be found. It has its own *FF in* column in the pilot tables now, a *Friendly fire* column in Targets and a list in the pilot pop-up. *Dmg in* still counts damage from other sides only, and the *FF* column is now called *FF out*.
   - Seen from one pilot, the *Friendly fire* tile added up what the pilot dealt and took. It shows the two apart.

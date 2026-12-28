@@ -1,5 +1,6 @@
 """Excluding a log for everyone: only in the fight where it was done, and in every number that fight shows."""
 
+from django.core.management import call_command
 from django.db import connection
 from django.db.migrations.executor import MigrationExecutor
 from django.test import TestCase, TransactionTestCase
@@ -240,7 +241,7 @@ class UpgradeTest(TransactionTestCase):
         return MigrationExecutor(connection).loader.project_state([("fightlog", name)]).apps
 
     def test_todays_exclusions_stay_in_all_their_fights(self):
-        self.addCleanup(self.migrate, "0006_remove_combatlog_excluded")
+        self.addCleanup(call_command, "migrate", "fightlog", verbosity=0)
         apps = self.migrate("0004_group_moves")
         old = {name: apps.get_model("fightlog", name) for name in ("CombatLog", "Engagement", "Fight")}
         user = apps.get_model("auth", "User").objects.create(username="curator")

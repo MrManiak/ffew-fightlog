@@ -19,6 +19,7 @@ urlpatterns = [
     path("api/fight/<int:fight_id>/status/", api.fight_status, name="api_fight_status"),
     path("upload/", upload.upload_page, name="upload"),
     path("api/logs/", upload.upload_api, name="api_upload"),
+    path("api/logs/status/", upload.logs_status, name="api_logs"),
     path("api/logs/<int:log_id>/", upload.log_status, name="api_log"),
     path("my-logs/", upload.my_logs, name="my_logs"),
     path("logs/<int:log_id>/delete/", upload.delete_log, name="delete_log"),

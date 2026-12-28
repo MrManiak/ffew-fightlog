@@ -618,10 +618,12 @@ class FightRebuilder:
     def _save_system_and_title(self, logs, start, end, sides):
         fight = self.fight
         if fight.system_source not in (Fight.SystemSource.MANUAL, Fight.SystemSource.ZKB):
-            name, wspace = system_from_logs(logs, start, end)
-            system = resolve.solar_system_by_name(name) if name else None
+            system, source, wspace = resolve.solar_system(zkb.system_of_kills(fight)), Fight.SystemSource.ZKB, False
+            if system is None:
+                name, wspace = system_from_logs(logs, start, end)
+                system, source = resolve.solar_system_by_name(name) if name else None, Fight.SystemSource.LOG
             if system:
-                fight.system, fight.system_source = system, Fight.SystemSource.LOG
+                fight.system, fight.system_source = system, source
             elif wspace:
                 fight.system, fight.system_source = None, Fight.SystemSource.WSPACE_UNKNOWN
             else:

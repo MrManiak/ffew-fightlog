@@ -3,22 +3,46 @@ from datetime import timezone as dt_timezone
 
 from django.contrib.auth.decorators import login_required, permission_required
 from django.core.paginator import Paginator
-from django.db.models import Count, Q
+from django.db.models import Count, Exists, OuterRef, Q, Subquery
 from django.http import Http404
 from django.shortcuts import redirect, render
 from django.urls import reverse
 
 from fightlog import app_settings
 from fightlog.forms import FightSearchForm
-from fightlog.models import DiscordWebhook, Fight, FightRedirect, Participant, Side
+from fightlog.models import (
+    Alliance,
+    CombatLog,
+    Corporation,
+    DiscordWebhook,
+    Engagement,
+    Fight,
+    FightRedirect,
+    Participant,
+    ParticipantShip,
+    Side,
+    Tag,
+)
 from fightlog.services.analysis import default_side, fight_logs, kill_links
-from fightlog.services.curation import side_groups
+from fightlog.services.curation import nearby_fights, side_groups
 from fightlog.services.deletion import retention_label
 from fightlog.services.fights import can_curate, can_edit, can_view
 
 
+def _who(name: str) -> Q:
+    """Participants called ``name``, or in a corporation or alliance with that name or ticker."""
+    found = Q(name__iexact=name) | Q(corporation_ticker__iexact=name) | Q(alliance_ticker__iexact=name)
+    for org, model in (("corporation", Corporation), ("alliance", Alliance)):
+        for org_id, ticker in model.objects.filter(name__iexact=name).values_list("pk", "ticker"):
+            found |= Q(**{f"{org}_id": org_id})
+            if ticker:  # all there is of pilots whom ESI didn't tell us about
+                found |= Q(**{f"{org}_id": None, f"{org}_ticker": ticker})
+    return found
+
+
 def _search(form: FightSearchForm, show_deleted: bool = False):
-    fights = Fight.objects.select_related("system", "deleted_by").prefetch_related("tags")
+    """Each filter is a subquery: joining participants, ships and logs multiplies the rows of a large fight."""
+    fights = Fight.objects.select_related("system", "deleted_by").prefetch_related("tags", "sides")
     if not show_deleted:
         fights = fights.filter(deleted_at__isnull=True)
     if not form.is_valid():
@@ -30,29 +54,29 @@ def _search(form: FightSearchForm, show_deleted: bool = False):
         fights = fights.filter(start_at__lte=datetime.combine(data["date_to"], time.max, dt_timezone.utc))
     if data["system"]:
         fights = fights.filter(Q(system__name__iexact=data["system"]) | Q(system__region_name__iexact=data["system"]))
+    participants = Participant.objects.filter(fight=OuterRef("pk"))
     if data["who"]:
-        who = data["who"]
-        fights = fights.filter(
-            Q(participants__name__iexact=who)
-            | Q(participants__corporation_ticker__iexact=who)
-            | Q(participants__alliance_ticker__iexact=who)
-        )
+        fights = fights.filter(Exists(participants.filter(_who(data["who"]))))
     if data["ship"]:
-        fights = fights.filter(participants__ship_rows__type_name__iexact=data["ship"])
+        ships = ParticipantShip.objects.filter(participant__fight=OuterRef("pk"), type_name__iexact=data["ship"])
+        fights = fights.filter(Exists(ships))
     if data["uploader"]:
-        fights = fights.filter(
-            Q(engagements__log__uploads__user__username__iexact=data["uploader"])
-            | Q(engagements__log__uploads__user__profile__main_character__character_name__iexact=data["uploader"])
+        uploaded = Engagement.objects.filter(
+            Q(log__uploads__user__username__iexact=data["uploader"])
+            | Q(log__uploads__user__profile__main_character__character_name__iexact=data["uploader"]),
+            fight=OuterRef("pk"),
         )
+        fights = fights.filter(Exists(uploaded))
     if data["text"]:
         text = data["text"].lstrip("#")
-        fights = fights.filter(Q(title__icontains=text) | Q(notes__icontains=text) | Q(tags__name__iexact=text))
+        tagged = Exists(Tag.objects.filter(fights=OuterRef("pk"), name__iexact=text))
+        fights = fights.filter(Q(title__icontains=text) | Q(notes__icontains=text) | tagged)
     if data["min_pilots"]:
-        fights = fights.annotate(n_pilots=Count("participants", filter=Q(participants__kind="pilot"), distinct=True))
-        fights = fights.filter(n_pilots__gte=data["min_pilots"])
+        pilots = participants.filter(kind=Participant.Kind.PILOT).values("fight").annotate(n=Count("pk"))
+        fights = fights.alias(n_pilots=Subquery(pilots.values("n"))).filter(n_pilots__gte=data["min_pilots"])
     if data["ours"]:
-        fights = fights.filter(participants__is_aa_member=True)
-    return fights.distinct()
+        fights = fights.filter(Exists(participants.filter(is_aa_member=True)))
+    return fights
 
 
 @login_required
@@ -110,6 +134,31 @@ def _get_fight(fight_id: int):
     return fight, None
 
 
+def _uploader_name(user) -> str:
+    if user is None:
+        return "deleted user"
+    profile = getattr(user, "profile", None)
+    return profile.main_character.character_name if profile and profile.main_character else user.username
+
+
+def _manual_attributions(fight: Fight, participants: list[Participant], logs: list[CombatLog]) -> list[dict]:
+    """What curators attributed by hand. ``is_idle``: it has no effect until the pilot and the log are both back."""
+    names, log_ids = {p.key: p.name for p in participants}, {log.pk for log in logs}
+    rows = []
+    for chosen in fight.attribution_overrides.order_by("raw_label", "pk"):
+        key = f"s:{chosen.log_id}:{chosen.polarity}:{chosen.raw_label}"
+        rows.append(
+            {
+                "key": key,
+                # The actor is no participant any more once each of its events has the pilot's name.
+                "actor": names.get(key, f"Unknown {chosen.raw_label}"),
+                "pilot": chosen.participant_key.removeprefix("p:"),
+                "is_idle": chosen.participant_key not in names or chosen.log_id not in log_ids,
+            }
+        )
+    return rows
+
+
 @login_required
 @permission_required("fightlog.basic_access")
 def fight_detail(request, fight_id: int):
@@ -120,14 +169,8 @@ def fight_detail(request, fight_id: int):
         raise Http404("No such fight")
     logs = fight_logs(fight)
     for log in logs:
-        log.uploader_names = ", ".join(
-            (
-                u.user.profile.main_character.character_name
-                if getattr(u.user, "profile", None) and u.user.profile.main_character
-                else u.user.username
-            )
-            for u in log.uploads.select_related("user__profile__main_character")
-        )
+        uploads = log.uploads.order_by("uploaded_at", "pk").select_related("user__profile__main_character")
+        log.uploader_names = ", ".join(_uploader_name(upload.user) for upload in uploads)
     sides = list(fight.sides.all())
     participants = list(
         fight.participants.filter(kind__in=[Participant.Kind.PILOT, Participant.Kind.SHIP_ONLY])
@@ -135,7 +178,13 @@ def fight_detail(request, fight_id: int):
         .order_by("name")
     )
     pilots = [p for p in participants if p.kind == Participant.Kind.PILOT]
-    unknown_actors = [p for p in participants if p.kind == Participant.Kind.SHIP_ONLY and not p.attributed_to_id]
+    attributions = _manual_attributions(fight, participants, logs)
+    settled = {row["key"] for row in attributions if not row["is_idle"]}  # some only once the fight is rebuilt
+    unknown_actors = [
+        p
+        for p in participants
+        if p.kind == Participant.Kind.SHIP_ONLY and not p.attributed_to_id and p.key not in settled
+    ]
     editable = can_edit(request.user, fight)
     can_post = request.user.has_perm("fightlog.post_to_discord") and not fight.is_deleted
     default = default_side(fight)
@@ -157,6 +206,7 @@ def fight_detail(request, fight_id: int):
         "logs": logs,
         "pilots": pilots,
         "unknown_actors": unknown_actors,
+        "manual_attributions": attributions,
         "kills": kill_links(fight),
         "changes": fight.changes.select_related("user")[:50],
         "can_edit": editable,
@@ -164,19 +214,17 @@ def fight_detail(request, fight_id: int):
         "can_post": can_post,
         "webhooks": DiscordWebhook.objects.filter(is_enabled=True) if can_post else [],
         "discord_posts": fight.discord_posts.select_related("webhook", "user")[:10],
-        "other_fights": (
-            Fight.objects.exclude(pk=fight.pk).filter(
-                deleted_at__isnull=True, start_at__lte=fight.end_at, end_at__gte=fight.start_at
-            )[:20]
-            if editable
-            else []
-        ),
+        "other_fights": nearby_fights(fight, request.user) if editable else [],
         "summary": fight.summary or {},
         "side_choices": sides + [Side(pk=0, name="Unknown")],
         "side_groups": (
             sorted(side_groups(fight).values(), key=lambda group: (-len(group.pilots), group.label)) if editable else []
         ),
-        "engagements": fight.engagements.select_related("log").order_by("start_at"),
+        "engagements": (
+            fight.engagements.select_related("log")
+            .only("start_at", "end_at", "log__listener_name")
+            .order_by("start_at")
+        ),
         "settings": {"analysis_cache": app_settings.FIGHTLOG_ANALYSIS_CACHE_SECONDS},
         "retention": retention_label(),
     }

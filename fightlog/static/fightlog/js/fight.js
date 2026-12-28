@@ -6,22 +6,24 @@
     const storageKey = `fightlog-fight-${config.id}`;
     const params = new URLSearchParams(window.location.search);
 
+    // Key, label, and the colour on a light and on a dark background. Each has a contrast of at least 3:1 on the cards
+    // of Alliance Auth's themes.
     const SERIES = [
-        ["damage_out", "Damage out", "#2e7d32"],
-        ["damage_in", "Damage in", "#c62828"],
-        ["rep_out", "Reps out", "#1565c0"],
-        ["rep_in", "Reps in", "#6a1b9a"],
-        ["neut_out", "Neut/nos out (GJ)", "#ef6c00"],
-        ["neut_in", "Neut/nos in (GJ)", "#795548"],
-        ["jam_out", "Jams out", "#00838f"],
-        ["jam_in", "Jams in", "#ad1457"],
-        ["tackle_out", "Tackle out", "#9e9d24"],
-        ["tackle_in", "Tackle in", "#5d4037"],
-        ["friendly_fire", "Friendly fire", "#9e9e9e"],
-        ["missile_out", "Damage to missiles", "#e040fb"],
+        ["damage_out", "Damage out", "#2e7d32", "#0bc868"],
+        ["damage_in", "Damage in", "#c62828", "#f82715"],
+        ["rep_out", "Reps out", "#1565c0", "#2991c7"],
+        ["rep_in", "Reps in", "#6a1b9a", "#8e61fc"],
+        ["neut_out", "Neut/nos out (GJ)", "#ef6c00", "#fb8b00"],
+        ["neut_in", "Neut/nos in (GJ)", "#795548", "#99795e"],
+        ["jam_out", "Jams out", "#00838f", "#54f1fa"],
+        ["jam_in", "Jams in", "#ad1457", "#f537a4"],
+        ["tackle_out", "Tackle out", "#969522", "#dcfe33"],
+        ["tackle_in", "Tackle in", "#5d4037", "#fdd7ac"],
+        ["friendly_fire", "Friendly fire", "#8c8c8c", "#afafaf"],
+        ["missile_out", "Damage to missiles", "#e040fb", "#ef93fc"],
     ];
     const COUNT_SERIES = new Set(["jam_out", "jam_in", "tackle_out", "tackle_in"]);
-    const SERIES_COLOR = Object.fromEntries(SERIES.map(([key, , color]) => [key, color]));
+    const SERIES_COLORS = Object.fromEntries(SERIES.map(([key, , ...colors]) => [key, colors]));
     // The totals strip above the chart: one tile per measure, out and in as seen from the perspective.
     const TOTALS = [
         { label: "Damage", out: ["damage_out"], in: ["damage_in"] },
@@ -141,6 +143,33 @@
         window.history.replaceState(null, "", url);
     }
 
+    // What the chart is drawn on, and what fits it. Read from the page: Darkly doesn't say anywhere that it is dark.
+    let theme = null;
+    const themed = ([onLight, onDark]) => (theme.dark ? onDark : onLight);
+
+    function readTheme() {
+        let background = "rgb(255, 255, 255)";
+        for (let node = el("timeline"); node; node = node.parentElement) {
+            const color = getComputedStyle(node).backgroundColor;
+            // Anything see-through is an rgba().
+            if (color.startsWith("rgb(")) {
+                background = color;
+                break;
+            }
+        }
+        const [r, g, b] = background.match(/[\d.]+/g).map((v) => {
+            const c = v / 255;
+            return c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
+        });
+        const dark = 0.2126 * r + 0.7152 * g + 0.0722 * b < 0.18; // where white stands out more than black
+        return {
+            background,
+            dark,
+            ink: getComputedStyle(el("timeline")).getPropertyValue("--bs-secondary-color").trim() || (dark ? "#dee2e6" : "#6c757d"),
+            grid: dark ? "rgba(255, 255, 255, 0.15)" : "rgba(0, 0, 0, 0.1)",
+        };
+    }
+
     let chart = null;
     // Series switched off in the chart legend: the chart is rebuilt on every refresh, and they stay off.
     const hiddenSeries = new Set();
@@ -149,7 +178,7 @@
 
     // Deaths on the timeline: one marker per killmail along the bottom of the plot, shaped and coloured by the
     // victim's side. Hovering one shows who lost what with a guide line through the chart; a click opens zKillboard.
-    const DEATH_COLOR = { ours: "#2e7d32", theirs: "#c62828", unknown: "#757575" };
+    const DEATH_COLORS = { ours: SERIES_COLORS.damage_out, theirs: SERIES_COLORS.damage_in, unknown: ["#757575", "#afafaf"] };
     const DEATH_LABEL_SPACING = 80; // px per death on average before ship names are drawn
     const deaths = { list: [], hits: [], hovered: null, changed: false, labelled: 0 };
     let deathTip = null;
@@ -173,7 +202,7 @@
             .map((kill) => ({ kill, index: (kill.time - first) / result.bucket }));
     }
 
-    function drawDeathMarker(ctx, x, y, kind, hovered, ring) {
+    function drawDeathMarker(ctx, x, y, kind, hovered) {
         const r = hovered ? 7 : 5;
         ctx.beginPath();
         if (kind === "ours") {
@@ -185,10 +214,10 @@
             ctx.lineTo(x - r - 1, y);
             ctx.closePath();
         }
-        ctx.fillStyle = DEATH_COLOR[kind];
+        ctx.fillStyle = themed(DEATH_COLORS[kind]);
         ctx.fill();
         ctx.lineWidth = 2;
-        ctx.strokeStyle = ring;
+        ctx.strokeStyle = theme.background;
         ctx.stroke();
     }
 
@@ -267,9 +296,6 @@
         afterDatasetsDraw(chartInstance) {
             const list = deaths.list || [];
             const { ctx, chartArea: area, scales } = chartInstance;
-            const style = getComputedStyle(chartInstance.canvas);
-            const ring = style.getPropertyValue("--bs-body-bg").trim() || "#fff";
-            const ink = style.getPropertyValue("--bs-secondary-color").trim() || "#6c757d";
             // Deaths seconds apart would sit on top of each other: stack them upwards instead.
             const placed = [];
             list.forEach((death, i) => {
@@ -286,7 +312,7 @@
             const hoveredSpot = placed.find((p) => p.i === deaths.hovered);
             if (hoveredSpot) {
                 const x = hoveredSpot.x;
-                ctx.strokeStyle = ink;
+                ctx.strokeStyle = theme.ink;
                 ctx.lineWidth = 1;
                 ctx.setLineDash([4, 3]);
                 ctx.beginPath();
@@ -304,7 +330,7 @@
             const order = placed.filter((p) => p !== hoveredSpot).concat(hoveredSpot ? [hoveredSpot] : []);
             order.forEach(({ x, y, i }) => {
                 const death = list[i];
-                drawDeathMarker(ctx, x, y, deathSide(death.kill).key, i === deaths.hovered, ring);
+                drawDeathMarker(ctx, x, y, deathSide(death.kill).key, i === deaths.hovered);
                 deaths.hits.push({ x, y, i });
                 if (!labelled || !death.kill.ship) {
                     return;
@@ -323,9 +349,9 @@
                 }
                 labelBoxes.push({ x0: x - half, x1: x + half, ty });
                 ctx.lineWidth = 3;
-                ctx.strokeStyle = ring;
+                ctx.strokeStyle = theme.background;
                 ctx.strokeText(name, x, ty);
-                ctx.fillStyle = ink;
+                ctx.fillStyle = theme.ink;
                 ctx.fillText(name, x, ty);
                 deaths.labelled += 1;
             });
@@ -339,8 +365,8 @@
         legend.hidden = !list.length;
         const shape = (kind) =>
             kind === "ours"
-                ? `<svg width="12" height="12" aria-hidden="true"><circle cx="6" cy="6" r="5" fill="${DEATH_COLOR.ours}"/></svg>`
-                : `<svg width="12" height="12" aria-hidden="true"><path d="M6 0 L12 6 L6 12 L0 6 Z" fill="${DEATH_COLOR[kind]}"/></svg>`;
+                ? `<svg width="12" height="12" aria-hidden="true"><circle cx="6" cy="6" r="5" fill="${themed(DEATH_COLORS.ours)}"/></svg>`
+                : `<svg width="12" height="12" aria-hidden="true"><path d="M6 0 L12 6 L6 12 L0 6 Z" fill="${themed(DEATH_COLORS[kind])}"/></svg>`;
         const items = [
             ["ours", "our losses"],
             ["theirs", "their losses"],
@@ -384,12 +410,14 @@
             });
         }
         dropChart();
-        const datasets = SERIES.filter(([key]) => (series[key] || []).some((v) => v)).map(([key, label, color]) => ({
+        window.Chart.defaults.color = theme.ink;
+        window.Chart.defaults.borderColor = theme.grid;
+        const datasets = SERIES.filter(([key]) => (series[key] || []).some((v) => v)).map(([key, label, ...colors]) => ({
             key,
             label,
             data: series[key],
-            borderColor: color,
-            backgroundColor: color,
+            borderColor: themed(colors),
+            backgroundColor: themed(colors),
             yAxisID: COUNT_SERIES.has(key) ? "count" : "amount",
             hidden: hiddenSeries.has(key),
             tension: 0.2,
@@ -452,7 +480,7 @@
         const when = state.window ? `${time(state.window[0])}–${time(state.window[1])}` : "whole fight";
         const value = (label, keys, dir) => {
             const n = sumOf(result.series, keys);
-            const swatch = `<span class="d-inline-block rounded me-1 align-middle" style="width:12px;height:3px;background:${SERIES_COLOR[keys[0]] || "#9e9e9e"}"></span>`;
+            const swatch = `<span class="d-inline-block rounded me-1 align-middle" style="width:12px;height:3px;background:${themed(SERIES_COLORS[keys[0]] || SERIES_COLORS.friendly_fire)}"></span>`;
             const tail = dir ? ` <span class="small text-body-secondary">${dir}</span>` : "";
             return `<div class="text-nowrap" title="${esc(label)}${dir ? ` ${dir}` : ""}: ${fmt(n)}">${swatch}<span class="fw-semibold">${short(n)}</span>${tail}</div>`;
         };
@@ -598,6 +626,7 @@
                 renderTotals(result);
                 return;
             }
+            theme = readTheme();
             let chartError = "";
             try {
                 renderChart(result);
@@ -639,9 +668,11 @@
         return html + "</tbody></table>";
     }
 
+    const howMany = (data) => (data.events.length < data.total ? `first ${fmt(data.events.length)} of ${fmt(data.total)} events` : data.total);
+
     async function showEvents(start, end) {
         const data = await getJson(`${config.eventsUrl}?${query({ start: String(start), end: String(end), limit: "500" })}`);
-        modal(`Events ${time(start)}–${time(end)} (${data.total})`, eventsTable(data.events));
+        modal(`Events ${time(start)}–${time(end)} (${howMany(data)})`, eventsTable(data.events));
     }
 
     function list(title, rows, unit) {
@@ -693,7 +724,7 @@
         html += list("Repped by", data.repped_by, " HP") + list("Ewar and tackle by", data.ewar_by, "×");
         html += "</div></div>";
         const events = await getJson(`${config.eventsUrl}?${query({ key, limit: "300" })}`);
-        html += `<h6 class="mt-3">Events (${events.total})</h6>` + eventsTable(events.events);
+        html += `<h6 class="mt-3">Events (${howMany(events)})</h6>` + eventsTable(events.events);
         modal(p.name || key, html);
     }
 
@@ -814,8 +845,9 @@
             refresh();
         });
     });
+    // Ask on the click, not on submit: Alliance Auth locks a form at its first submit event, cancelled or not.
     document.querySelectorAll('form[action$="/edit/exclude/"]').forEach((form) => {
-        form.addEventListener("submit", (evt) => {
+        form.querySelector("[type=submit]").addEventListener("click", (evt) => {
             const reason = window.prompt("Why exclude this log for everyone?", "");
             if (reason === null) {
                 evt.preventDefault();
@@ -826,23 +858,60 @@
     });
     const discordForm = el("discord-form");
     if (discordForm) {
-        discordForm.addEventListener("submit", (evt) => {
+        discordForm.querySelector("[type=submit]").addEventListener("click", (evt) => {
             if (Number(discordForm.dataset.posted) > 0 && !window.confirm("This fight was already posted. Post it again?")) {
                 evt.preventDefault();
             }
         });
     }
 
+    // Does any form hold something else than what the server sent?
+    function hasUnsavedInput() {
+        const changed = (field) => {
+            if (field.options) {
+                const options = Array.from(field.options);
+                const marked = options.filter((o) => o.defaultSelected);
+                // A list for one choice opens with the last one marked as selected, or else with the first.
+                const sent = field.multiple ? marked : [marked.pop() || options[0]];
+                return options.some((o) => o.selected !== sent.includes(o));
+            }
+            if (field.type === "checkbox" || field.type === "radio") {
+                return field.checked !== field.defaultChecked;
+            }
+            return field.defaultValue !== undefined && field.value !== field.defaultValue; // buttons have no default
+        };
+        return Array.from(document.forms).some((form) => Array.from(form.elements).some(changed));
+    }
+
+    // A form is on its way: reloading now could stop it.
+    let sending = false;
+    document.addEventListener("submit", (evt) => {
+        sending = sending || !evt.defaultPrevented;
+    });
+
     async function waitForBuild() {
         if (config.built) {
             return;
         }
+        const popUp = el("drill-modal");
+        const reloadIfSafe = () => {
+            const safe = !sending && !hasUnsavedInput() && !popUp.classList.contains("show");
+            if (safe) {
+                window.location.reload();
+            }
+            return safe;
+        };
         const timer = window.setInterval(async () => {
             try {
                 const status = await getJson(config.statusUrl);
                 if (status.built) {
                     window.clearInterval(timer);
-                    window.location.reload();
+                    if (!reloadIfSafe()) {
+                        popUp.addEventListener("hidden.bs.modal", reloadIfSafe);
+                        el("build-waiting").hidden = true;
+                        el("build-ready").hidden = false;
+                        el("build-reload").addEventListener("click", () => window.location.reload());
+                    }
                 }
             } catch (e) {
                 /* keep polling */

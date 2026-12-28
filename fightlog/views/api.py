@@ -66,9 +66,6 @@ def events(request, fight_id: int):
     logs = analysis_service.parse_logs_param(fight, request.GET.get("logs"))
     start = _int(request.GET.get("start"), 0, 0, 2**31 - 1)
     end = _int(request.GET.get("end"), 2**31 - 1, 0, 2**31 - 1)
-    window = _window(request)
-    if window:
-        start, end = max(start, window[0]), min(end, window[1])
     kinds = set()
     for name in (request.GET.get("kinds") or "").split(","):
         name = name.strip().upper()
@@ -83,6 +80,8 @@ def events(request, fight_id: int):
         kinds or None,
         _int(request.GET.get("limit"), 200, 1, 1000),
         _int(request.GET.get("offset"), 0, 0, 10**7),
+        request.GET.get("perspective"),
+        _window(request),
     )
     return JsonResponse(result)
 

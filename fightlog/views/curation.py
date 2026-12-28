@@ -56,6 +56,38 @@ def _gone_is_404(view):
     return wrapper
 
 
+def _other_fight(request, fight: Fight, listed: str) -> Fight | None:
+    """The fight to merge with or to move to: the one whose number was filled in, else the one picked in the list.
+
+    None when it can't be that one. A message on the fight page says why.
+    """
+    number = request.POST.get("number", "").strip().lstrip("#") or request.POST.get(listed, "")
+    if not number:
+        messages.error(request, "Pick a fight or fill in its number.")
+        return None
+    try:
+        pk = int(number)
+    except ValueError:
+        messages.error(request, f"“{number[:20]}” is not a fight number.")
+        return None
+    # A fight that was merged away is part of another one now.
+    other = Fight.objects.filter(pk=pk).first() or Fight.objects.filter(redirects__old_id=pk).first()
+    if other is None or not can_view(request.user, other):
+        problem = f"There is no fight #{pk}."
+    elif other.pk == fight.pk:
+        problem = f"#{pk} is this fight. Pick another one."
+    elif other.is_deleted:
+        problem = f"Fight #{pk} is deleted. Restore it first."
+    elif not can_edit(request.user, other):
+        problem = f"This needs edit rights on both fights, and you can't edit fight #{pk}."
+    elif curation.is_too_far(fight, other):
+        problem = f"Fight #{pk} was on {other.start_at:%Y-%m-%d}. That is more than a day away from this one."
+    else:
+        return other
+    messages.error(request, problem)
+    return None
+
+
 @login_required
 @permission_required("fightlog.basic_access")
 @require_POST
@@ -78,8 +110,16 @@ def edit(request, fight_id: int, action: str):
     elif action == "tags":
         curation.set_tags(fight, post.get("tags", "").replace(",", " ").split(), user)
     elif action == "system":
-        if not curation.set_system(fight, post.get("system", ""), user):
-            messages.error(request, "No solar system with that name.")
+        name = post.get("system", "").strip()
+        if name:
+            if not curation.set_system(fight, name, user):
+                messages.error(request, "No solar system with that name.")
+        elif curation.reset_system(fight, user):
+            messages.success(
+                request, "The system is no longer set by hand. The rebuild finds it from the kills or the logs."
+            )
+        else:
+            messages.info(request, "The system is already found automatically.")
     elif action == "side":
         posted = list(dict.fromkeys(post.getlist("keys")))
         known = set(fight.participants.values_list("key", flat=True)) | set(curation.side_groups(fight))
@@ -98,7 +138,11 @@ def edit(request, fight_id: int, action: str):
         side = get_object_or_404(Side, pk=post.get("side"), fight=fight)
         curation.rename_side(side, post.get("name", "").strip() or side.name, user)
     elif action == "attribute":
-        if not curation.attribute(fight, post.get("actor", ""), post.get("pilot", ""), user):
+        actor, pilot = post.get("actor", ""), post.get("pilot", "")
+        if pilot == "auto":
+            if not curation.reset_attribution(fight, actor, user):
+                messages.info(request, "Nothing to undo.")
+        elif not curation.attribute(fight, actor, pilot, user):
             messages.error(request, "That actor can't be attributed.")
     elif action in ("exclude", "include"):
         # Once per log, however many stretches of it are in this fight.
@@ -113,16 +157,14 @@ def edit(request, fight_id: int, action: str):
         else:
             messages.error(request, "Pick a split time inside the fight.")
     elif action == "merge":
-        other = get_object_or_404(Fight, pk=post.get("other"))
-        if not can_edit(user, other):
-            return HttpResponseForbidden("Merging needs edit rights on both fights.")
-        target_fight = curation.merge_fights([fight, other], user)
+        other = _other_fight(request, fight, "other")
+        if other:
+            target_fight = curation.merge_fights([fight, other], user)
     elif action == "move":
         engagement = get_object_or_404(Engagement, pk=post.get("engagement"), fight=fight)
-        target = get_object_or_404(Fight, pk=post.get("target"))
-        if not can_edit(user, target):
-            return HttpResponseForbidden("Moving needs edit rights on both fights.")
-        curation.move_engagement(engagement, target, user)
+        target = _other_fight(request, fight, "target")
+        if target:
+            curation.move_engagement(engagement, target, user)
     return redirect(target_fight.get_absolute_url())
 
 

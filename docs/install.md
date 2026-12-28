@@ -139,7 +139,7 @@ If it was lowered, raise it under `[mysqld]` in the server config and restart th
 2. On *Upload*, pick a gamelog from a recent fight (`Documents\EVE\logs\Gamelogs`). Within a few seconds its row reads *Parsed* and links to a fight.
 3. Open the fight: the timeline and per-side tables appear. A minute or two later the zKillboard kills and the system fill in, if zKillboard has the kills.
 
-If a row stays on *Queued for processing.*, the Celery worker isn't running or hasn't loaded the plugin: restart it. If it reads *Rejected: HTTP 413*, see step 4.
+If a row stays on *Queued for processing.*, the Celery worker isn't running or hasn't loaded the plugin: restart it. After 15 minutes without news the row reads *Still processing, see My logs*. If it reads *Upload failed: HTTP 413*, see step 4.
 
 If a row reads *Failed: Something went wrong on the server*, the reason is in Auth's `log/extensions.log`, after "Processing log … failed". The plugin tries again by itself for about 8 minutes when it can't reach the database, so a short outage shows no failure. Otherwise, fix the cause and upload the same file again.
 

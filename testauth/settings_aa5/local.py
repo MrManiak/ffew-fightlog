@@ -19,7 +19,10 @@ SITE_URL = "https://www.example.com"
 CSRF_TRUSTED_ORIGINS = [SITE_URL]
 DEBUG = False
 
-INSTALLED_APPS += ["fightlog"]
+INSTALLED_APPS += [
+    "allianceauth.theme.bootstrap",  # a theme the browser tests use; since AA 5.7 its CSS is in a template of this app
+    "fightlog",
+]
 
 ESI_SSO_CLIENT_ID = "dummy"
 ESI_SSO_CLIENT_SECRET = "dummy"

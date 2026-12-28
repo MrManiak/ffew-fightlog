@@ -10,9 +10,15 @@ or `tox -e browser`, as CI does.
 The pages load Bootstrap, Chart.js and DataTables from their CDNs, as Alliance Auth's bundles do.
 """
 
+import math
 import os
 import re
+import tempfile
 import threading
+import time
+from datetime import timedelta
+from itertools import combinations
+from pathlib import Path
 from unittest import mock, skipUnless
 from urllib.parse import parse_qs, urlsplit
 from uuid import uuid4
@@ -20,11 +26,14 @@ from uuid import uuid4
 from django.conf import settings
 from django.contrib.staticfiles.testing import StaticLiveServerTestCase
 from django.core.files.uploadedfile import SimpleUploadedFile
+from django.db.models import F
 from django.test import Client, TestCase
 from django.urls import reverse
 
-from fightlog.models import CombatLog, Fight
-from fightlog.services import zkb
+from allianceauth.theme.bootstrap.auth_hooks import BootstrapDarkThemeHook
+
+from fightlog.models import CombatLog, DiscordWebhook, Fight
+from fightlog.services import curation, ingest, zkb
 from fightlog.services.analysis import clear_lru
 from fightlog.services.rebuild import rebuild_fight
 
@@ -184,6 +193,68 @@ SERIES_OFF_JS = """(label) => {
     const i = c.data.datasets.findIndex((d) => d.label === label);
     return i >= 0 && !c.isDatasetVisible(i);
 }"""
+
+# All that the chart can have, in the order of its legend.
+LINES = ["damage_out", "damage_in", "rep_out", "rep_in", "neut_out", "neut_in", "jam_out", "jam_in"]
+LINES += ["tackle_out", "tackle_in", "friendly_fire", "missile_out"]
+
+# Notes down the colours of all that is written and filled on the chart.
+NOTE_INK_JS = """() => {
+    window.inks = {fillText: new Set(), fill: new Set()};
+    Object.entries(window.inks).forEach(([name, seen]) => {
+        const draw = CanvasRenderingContext2D.prototype[name];
+        CanvasRenderingContext2D.prototype[name] = function (...args) {
+            seen.add(this.fillStyle);
+            return draw.apply(this, args);
+        };
+    });
+}"""
+
+COLORS_JS = """() => {
+    const c = window.fightlog.chart();
+    Object.values(window.inks).forEach((seen) => seen.clear());
+    c.draw();
+    return {
+        card: getComputedStyle(document.querySelector('#timeline').closest('.card')).backgroundColor,
+        text: Array.from(window.inks.fillText),
+        marks: Array.from(window.inks.fill),
+        lines: Object.fromEntries(c.data.datasets.map((d) => [d.key, d.borderColor])),
+        grid: c.scales.amount.options.grid.color,
+        swatches: Object.fromEntries(Array.from(document.querySelectorAll('#totals [data-total]')).map((tile) =>
+            [tile.dataset.total, Array.from(tile.querySelectorAll('.rounded')).map((s) => getComputedStyle(s).backgroundColor)])),
+        deaths: Array.from(document.querySelectorAll('#death-legend svg > *')).map((s) => getComputedStyle(s).fill),
+    };
+}"""
+
+
+# Whatever is dropped becomes a folder with a file and a folder in it that can't be read.
+UNREADABLE_JS = """() => {
+    const folder = (name, batches) => ({
+        name, isDirectory: true,
+        createReader: () => ({ readEntries: (ok, failed) => batches.length ? ok(batches.shift()) : failed() }),
+    });
+    const file = { name: "20261025_195145_90000001.txt", isFile: true, file: (ok, failed) => failed() };
+    DataTransferItem.prototype.webkitGetAsEntry = () => folder("Gamelogs", [[file, folder("locked", [])], []]);
+}"""
+
+
+def rgba(color: str) -> list[float]:
+    """The red, green, blue (0 to 255) and alpha of #rrggbb, rgb() or rgba()."""
+    if color.startswith("#"):
+        return [int(color[i : i + 2], 16) for i in (1, 3, 5)] + [1]
+    parts = [float(part) for part in re.findall(r"[\d.]+", color)]
+    return parts if len(parts) == 4 else [*parts, 1]
+
+
+def contrast(color: str, background: str) -> float:
+    """The contrast ratio of WCAG 2, for a colour that can be see-through on one that isn't."""
+    *behind, _ = rgba(background)
+    *front, alpha = rgba(color)
+    levels = []
+    for rgb in ([f * alpha + b * (1 - alpha) for f, b in zip(front, behind)], behind):
+        linear = [v / 12.92 if v <= 0.04045 else ((v + 0.055) / 1.055) ** 2.4 for v in (c / 255 for c in rgb)]
+        levels.append(0.2126 * linear[0] + 0.7152 * linear[1] + 0.0722 * linear[2] + 0.05)
+    return max(levels) / min(levels)
 
 
 class OneRequestAtATime(StaticLiveServerTestCase.static_handler):
@@ -637,6 +708,350 @@ class FightPageTest(BrowserTestCase):
         self.assertTrue(page.is_visible("#death-legend"))
 
 
+class ChartColorsTest(BrowserTestCase):
+    """The chart on the themes of Alliance Auth that a user can pick in the menu."""
+
+    def open_with(self, theme: str) -> dict:
+        """Open the fight with every line in the chart, and zoom in until the deaths have names."""
+        session = self.client.session
+        session["THEME"] = theme  # where Alliance Auth keeps the choice
+        session.save()
+        self.page.add_init_script(f"({NOTE_INK_JS})()")
+        self.page.route("**/analysis/?*", self.fill_every_line)
+        self.open_fight()
+        self.drag_across_chart(0.55, 0.8)
+        self.assertGreater(self.page.evaluate(DEATHS_JS)["labelled"], 0)
+        # Without the tooltip, which has a background of its own.
+        self.page.mouse.move(0, 0)
+        self.page.wait_for_function(TOOLTIP_QUIET_JS)
+        return self.page.evaluate(COLORS_JS)
+
+    @staticmethod
+    def fill_every_line(route):
+        """Give every line a value, and some of the deaths no side."""
+        response = route.fetch()
+        result = response.json()
+        for name in [*LINES, "cap_out"]:
+            result["series"][name][0] = result["series"][name][0] or 1
+        for kill in result["kills"][::3]:
+            kill["side"] = None
+        route.fulfill(response=response, json=result)
+
+    def assert_readable(self, colors: dict):
+        card = colors["card"]
+        self.assertEqual(list(colors["lines"]), LINES)
+        for (one, a), (other, b) in combinations(colors["lines"].items(), 2):
+            self.assertGreater(math.dist(rgba(a)[:3], rgba(b)[:3]), 35, f"{one} and {other} look the same")
+        for name, color in colors["lines"].items():
+            self.assertGreaterEqual(contrast(color, card), 3, f"{name}: {color} on {card}")
+        self.assertTrue(colors["text"])
+        for color in colors["text"]:
+            self.assertGreaterEqual(contrast(color, card), 4.5, f"text: {color} on {card}")
+        # The death markers, on the chart and in the line below it, and the colours in the chart's legend.
+        self.assertEqual(len(colors["deaths"]), 3)
+        for color in colors["marks"] + colors["deaths"]:
+            self.assertGreaterEqual(contrast(color, card), 3, f"mark: {color} on {card}")
+        # The grid shows, and stays behind the lines.
+        self.assertTrue(1.2 < contrast(colors["grid"], card) < 2, colors["grid"])
+        # The totals above the chart have the colours of its lines.
+        shown = {name: [rgba(color) for color in swatches] for name, swatches in colors["swatches"].items()}
+        lines = {name: rgba(color) for name, color in colors["lines"].items()}
+        self.assertEqual(shown["Damage"], [lines["damage_out"], lines["damage_in"]])
+        self.assertEqual(shown["Reps"], [lines["rep_out"], lines["rep_in"]])
+        self.assertEqual(shown["Friendly fire"], [lines["friendly_fire"]])
+        self.assertEqual(shown["Cap transfers (GJ)"], [lines["friendly_fire"]] * 2)  # has no line
+
+    def test_light_theme(self):
+        colors = self.open_with("allianceauth.theme.flatly.auth_hooks.FlatlyThemeHook")
+        self.assertEqual(colors["card"], "rgb(255, 255, 255)")
+        self.assert_readable(colors)
+
+    def test_dark_theme_that_does_not_say_so(self):
+        colors = self.open_with("allianceauth.theme.darkly.auth_hooks.DarklyThemeHook")
+        self.assertEqual(colors["card"], "rgb(48, 48, 48)")
+        self.assertIsNone(self.page.get_attribute("html", "data-bs-theme"))
+        self.assert_readable(colors)
+
+    def test_dark_theme_of_bootstrap(self):
+        colors = self.open_with(BootstrapDarkThemeHook().get_name())
+        self.assertEqual(colors["card"], "rgb(33, 37, 41)")
+        self.assert_readable(colors)
+
+
+class EventListTest(BrowserTestCase):
+    """The lists of events, behind a point of the chart and in a pilot's pop-up."""
+
+    def click_busiest_point(self) -> tuple[str, dict]:
+        """Click the bucket with the most damage. Returns the pop-up's title and the damage by line there."""
+        self.page.wait_for_function(READY_JS)
+        spot = self.page.evaluate(
+            "() => { const c = window.fightlog.chart(); const s = window.fightlog.lastResult().series;"
+            " const lines = ['damage_out', 'damage_in', 'friendly_fire', 'missile_out'];"
+            " const at = (i) => Object.fromEntries(lines.map((name) => [name, s[name][i]]));"
+            " const sums = s.damage_out.map((_, i) => lines.reduce((sum, name) => sum + s[name][i], 0));"
+            " const i = sums.indexOf(Math.max(...sums));"
+            " return {x: c.scales.x.getPixelForValue(i), damage: at(i)}; }"
+        )
+        box = self.page.locator("#timeline").bounding_box()
+        self.page.mouse.click(box["x"] + spot["x"], box["y"] + box["height"] * 0.5)
+        self.page.wait_for_selector("#drill-modal.show #events-table")
+        return self.page.inner_text("#drill-title"), spot["damage"]
+
+    def rows(self) -> list[dict]:
+        return self.page.evaluate(
+            "() => Array.from(document.querySelectorAll('#events-table tbody tr')).map((row) => {"
+            " const [, kind, src, tgt, , amount] = Array.from(row.children).map((cell) => cell.textContent.trim());"
+            " return {kind: kind.split(' ')[0], src, tgt, amount: Number(amount.replace(/\\D/g, ''))}; })"
+        )
+
+    def test_a_point_of_the_chart_lists_the_events_of_the_chosen_pilot_or_log(self):
+        self.open_fight()
+        page = self.page
+        page.check("#non-ships")  # the list has the hits on drones too
+        for choice in ("optgroup[label=Pilots] option", "optgroup[label=Logs] option"):
+            option = page.locator(f"#perspective {choice}", has_text="Pilot 001").first
+            with self.subTest(perspective=option.get_attribute("value")):
+                page.select_option("#perspective", option.get_attribute("value"))
+                page.wait_for_function(SETTLED_JS)
+                title, damage = self.click_busiest_point()
+                rows = self.rows()
+                self.assertTrue(title.endswith(f"({len(rows)})"), title)
+                self.assertEqual(sum(row["amount"] for row in rows if row["kind"] == "damage"), sum(damage.values()))
+                self.assertGreater(damage["damage_out"], 0)
+                self.assertEqual([row for row in rows if "Pilot 001" not in (row["src"], row["tgt"])], [])
+                self.close_modal()
+
+    def test_a_list_that_is_cut_off_says_so(self):
+        self.open_fight()
+        page = self.page
+        page.route("**/events/?*", lambda route: route.continue_(url=route.request.url.replace("limit=500", "limit=7")))
+        title, _ = self.click_busiest_point()
+        self.assertEqual(len(self.rows()), 7)
+        self.assertRegex(title, r"\(first 7 of [\d,]+ events\)$")
+        self.close_modal()
+
+        # The pilot's list ends after 300.
+        page.locator('a.fl-pilot[data-key="p:Pilot 001"]').first.click()
+        page.wait_for_selector("#drill-modal.show #weapons-table")
+        heading = page.locator("#drill-body h6", has_text=re.compile("^Events"))
+        self.assertEqual(len(self.rows()), 300)
+        self.assertRegex(heading.inner_text(), r"^Events \(first 300 of [\d,]+ events\)$")
+
+
+class AskFirstTest(BrowserTestCase):
+    """The buttons that ask something before they do it: a "no" must leave them working."""
+
+    @classmethod
+    def setUpTestData(cls):
+        super().setUpTestData()
+        cls.fight = main_fight()
+        cls.webhook = DiscordWebhook.objects.create(name="ops", url="https://discord.invalid/1")
+
+    def answer(self, press, reply: str | None) -> list[str]:
+        """Press the button and answer: None cancels. Returns the questions."""
+        asked = []
+
+        def on_dialog(dialog):
+            asked.append(dialog.message)
+            if reply is None:
+                dialog.dismiss()
+            else:
+                dialog.accept(reply)
+
+        self.page.once("dialog", on_dialog)
+        if reply is None:
+            press()
+        else:
+            with self.page.expect_navigation(timeout=10000):
+                press()
+            self.page.wait_for_function(READY_JS)
+        return asked
+
+    def test_exclude_after_a_no(self):
+        self.open_fight()
+        log_id = self.page.locator("#log-panel tbody tr").first.get_attribute("data-log-id")
+        button = self.page.locator(f"tr[data-log-id='{log_id}'] button")
+        question = ["Why exclude this log for everyone?"]
+        self.assertEqual(self.answer(button.click, None), question)
+        self.assertEqual(self.answer(lambda: button.press("Enter"), None), question)
+        self.assertFalse(self.fight.log_exclusions.exists())
+        self.assertEqual(self.answer(lambda: button.press("Enter"), "bad clock"), question)
+        exclusion = self.fight.log_exclusions.get()
+        self.assertEqual((str(exclusion.log_id), exclusion.reason), (log_id, "bad clock"))
+
+    def test_post_to_discord_again_after_a_no(self):
+        button = self.page.locator("#discord-form button")
+        with mock.patch("fightlog.tasks.post_fight_to_discord.apply_async") as send:
+            self.open_fight()
+            with self.page.expect_navigation():
+                button.click()  # the first time it doesn't ask
+            self.page.wait_for_function(READY_JS)
+            self.assertEqual(self.fight.discord_posts.count(), 1)
+            question = ["This fight was already posted. Post it again?"]
+            self.assertEqual(self.answer(button.click, None), question)
+            self.assertEqual(self.answer(lambda: button.press("Enter"), None), question)
+            self.assertEqual(self.fight.discord_posts.count(), 1)
+            self.assertEqual(self.answer(button.click, ""), question)
+            self.assertEqual(self.fight.discord_posts.count(), 2)
+            self.assertEqual(send.call_count, 2)
+
+
+class MergeFormTest(BrowserTestCase):
+    """Merging from the fight page. A merge can't be undone completely, so it takes a choice."""
+
+    @classmethod
+    def setUpTestData(cls):
+        super().setUpTestData()
+        cls.fight = main_fight()
+        start = cls.fight.end_at + timedelta(minutes=30)
+        cls.later = Fight.objects.create(title="later", start_at=start, end_at=start + timedelta(minutes=5))
+
+    def test_enter_in_the_empty_number_field_merges_nothing(self):
+        self.open_fight()
+        with self.page.expect_navigation():
+            self.page.press("form[action$='/edit/merge/'] [name=number]", "Enter")
+        self.page.wait_for_function(READY_JS)
+        self.assertIn("Pick a fight or fill in its number.", self.page.inner_text("body"))
+        self.assertTrue(Fight.objects.filter(pk=self.later.pk).exists())
+
+    def test_the_picked_fight_is_merged(self):
+        self.open_fight()
+        self.page.select_option("form[action$='/edit/merge/'] [name=other]", str(self.later.pk))
+        with self.page.expect_navigation():
+            self.page.click("form[action$='/edit/merge/'] button")
+        self.page.wait_for_function(READY_JS)
+        self.assertFalse(Fight.objects.filter(pk=self.later.pk).exists())
+        self.assertIn(self.fight_url, self.page.url)
+
+
+class RebuildDoneTest(BrowserTestCase):
+    """A page that was opened while the fight was being rebuilt."""
+
+    @classmethod
+    def setUpTestData(cls):
+        super().setUpTestData()
+        cls.fight = main_fight()
+        cls.fight.notes = "first line\r\nsecond line"
+        cls.fight.data_version += 1
+        cls.fight.save()
+
+    def open_unbuilt(self):
+        self.set_built(False)
+        self.page.add_init_script(
+            "{ const wait = window.setInterval;"
+            " window.setInterval = (f, ms, ...rest) => wait(f, ms === 4000 ? 200 : ms, ...rest); }"
+        )
+        self.open_fight()
+        self.assertIn("being rebuilt", self.page.inner_text("#build-banner"))
+        self.page.evaluate("() => { window.sameVisit = true; }")
+
+    def set_built(self, built: bool):
+        with OneRequestAtATime.lock:
+            Fight.objects.filter(pk=self.fight.pk).update(built_version=F("data_version") - (0 if built else 1))
+
+    def finish(self):
+        """The rebuild ends. Waits until the page has seen it, in whichever way it reacts."""
+        self.set_built(True)
+        self.page.wait_for_function(
+            "() => !window.sameVisit || !document.getElementById('build-banner').innerText.includes('being rebuilt')"
+        )
+
+    def assert_waits(self):
+        """The page didn't reload, but offers to."""
+        self.assertTrue(self.page.evaluate("() => window.sameVisit"))
+        self.assertTrue(self.page.is_visible("#build-banner"))
+        self.assertRegex(self.page.inner_text("#build-banner"), "^New data is ready")
+
+    def test_it_reloads_by_itself_when_nothing_would_be_lost(self):
+        self.open_unbuilt()
+        page = self.page
+        # These choices are kept in the address, and a text put back as it was is nothing new.
+        page.locator(".log-toggle").first.uncheck()
+        page.select_option("#bucket", "30")
+        page.select_option("#perspective", index=1)
+        page.fill("#e-title", "something else")
+        page.fill("#e-title", self.fight.title)
+        page.wait_for_function(READY_JS)
+        with page.expect_navigation():
+            self.finish()
+        page.wait_for_function(READY_JS)
+        self.assertEqual(page.locator("#build-banner").count(), 0)
+        self.assertEqual(page.input_value("#bucket"), "30")
+
+    def test_it_asks_while_a_form_has_unsaved_input(self):
+        page = self.page
+        for name, change, value in (
+            ("text", lambda: page.fill("#e-title", "Our best fight"), "() => document.getElementById('e-title').value"),
+            ("textarea", lambda: page.fill("#e-notes", "x"), "() => document.getElementById('e-notes').value"),
+            (
+                "select",
+                lambda: page.select_option("select[name=side]", "auto"),
+                "() => document.querySelector('select[name=side]').value",
+            ),
+            (
+                "multiple select",
+                lambda: page.select_option("#e-side-keys", ["p:Pilot 001", "p:Pilot 006"]),
+                "() => document.getElementById('e-side-keys').selectedOptions.length",
+            ),
+        ):
+            with self.subTest(field=name):
+                self.open_unbuilt()
+                change()
+                typed = page.evaluate(value)
+                self.finish()
+                self.assert_waits()
+                self.assertEqual(page.evaluate(value), typed)
+                with page.expect_navigation():
+                    page.click("#build-banner button")
+                page.wait_for_function(READY_JS)
+                self.assertEqual(page.locator("#build-banner").count(), 0)
+
+    def test_it_asks_while_the_pop_up_is_open(self):
+        self.open_unbuilt()
+        self.page.locator("a.fl-pilot").first.click()
+        self.page.wait_for_selector("#drill-modal.show #weapons-table")
+        self.finish()
+        self.assert_waits()
+        self.assertTrue(self.page.is_visible("#weapons-table"))
+        # Once it is closed, nothing would be lost any more. The banner is far above, out of sight.
+        self.page.wait_for_timeout(600)  # Bootstrap ignores Escape while the pop-up fades in
+        with self.page.expect_navigation():
+            self.page.keyboard.press("Escape")
+        self.page.wait_for_function(READY_JS)
+        self.assertEqual(self.page.locator("#build-banner").count(), 0)
+
+    def test_a_form_can_be_sent_when_the_new_data_is_ready(self):
+        self.open_unbuilt()
+        self.page.fill("#e-title", "Our best fight")
+        self.finish()
+        self.assert_waits()
+        with self.page.expect_navigation():
+            self.page.press("#e-title", "Enter")
+        self.page.wait_for_function(READY_JS)
+        self.assertEqual(self.page.inner_text("#fight-title"), "Our best fight")
+
+    def test_a_form_on_its_way_is_not_stopped(self):
+        self.open_unbuilt()
+        page = self.page
+        held = []
+        page.route("**/edit/exclude/", lambda route: held.append(route))
+        page.once("dialog", lambda dialog: dialog.accept("bad clock"))
+        page.locator("#log-panel button").first.click(no_wait_after=True)
+        page.wait_for_timeout(300)
+        self.assertEqual(len(held), 1)
+        self.set_built(True)
+        # Not finish(): Chromium answers no questions about a page that is being left.
+        page.wait_for_timeout(700)
+        with page.expect_navigation():
+            held[0].continue_()
+        page.wait_for_function(READY_JS)
+        self.assertEqual(self.fight.log_exclusions.get().reason, "bad clock")
+        # The log's exclusion starts another rebuild. Don't leave the page asking while the next test starts.
+        with page.expect_navigation():
+            self.set_built(True)
+        page.wait_for_function(READY_JS)
+
+
 class LogChoiceTest(BrowserTestCase):
     """Which logs a visitor sees when the fight's logs change between visits."""
 
@@ -969,3 +1384,386 @@ class FightListTest(BrowserTestCase):
         self.submit("#deleted-banner >> text=Delete for good now")
         self.assertEqual(Fight.objects.count(), fights - 1)
         self.assertEqual(page.locator(".alert", has_text="for good").count(), 1)
+
+
+# Holds every upload back until openGate() is called, and notes which files were sent and how many were read.
+GATE_JS = """
+    window.sent = [];
+    window.reads = 0;
+    const gate = new Promise((open) => { window.openGate = open; });
+    const send = window.fetch;
+    window.fetch = async (url, options) => {
+        if (options && options.method === "POST") {
+            window.sent.push(options.body.get("file").name);
+            await gate;
+        }
+        return send(url, options);
+    };
+    ["text", "arrayBuffer"].forEach((name) => {
+        const read = Blob.prototype[name];
+        Blob.prototype[name] = function () {
+            window.reads += 1;
+            return read.call(this);
+        };
+    });
+"""
+
+COUNTS_JS = """(expected) => Object.entries(expected).every(([name, n]) => window.fightlogUpload.counts[name] === n)"""
+LOOKED_AT_JS = """(n) => {
+    const c = window.fightlogUpload.counts;
+    return c.seen === n && c.sent + c.skipped === n;
+}"""
+
+
+class UploadPageTest(BrowserTestCase):
+    """The upload page (upload.js). Uploads are never committed here, so a log stays pending until a test processes it."""
+
+    @classmethod
+    def setUpTestData(cls):
+        cls.user = fleet_owner(permissions=ALL_PERMS)
+
+    def setUp(self):
+        super().setUp()
+        folder = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(folder.cleanup)
+        self.folder = Path(folder.name)
+        self.asked = []  # the requests for the status of logs
+        self.answered = 0
+        self.page.on("request", lambda r: self.asked.append(r.url) if self.is_status(r) else None)
+        for event in ("requestfinished", "requestfailed"):
+            self.page.on(event, self.count_answer)
+
+    @staticmethod
+    def is_status(request):
+        return request.method == "GET" and "/api/logs/" in request.url
+
+    def count_answer(self, request):
+        self.answered += self.is_status(request)
+
+    @staticmethod
+    def fixture_lines(text: str) -> list[str]:
+        return [line for line in fixture_bytes(FIVE_LOGS[0]).decode().split("\r\n") if text in line]
+
+    def write_log(self, name: str, lines=None, minutes_ago: int = 5) -> Path:
+        """A gamelog with 40 real damage lines and a miss, or with the given lines."""
+        if lines is None:
+            lines = [*self.fixture_lines(">to</font>")[:40], self.fixture_lines(" misses ")[0]]
+        pilot = re.search(r"_9000000(\d)", name)
+        listener = f"  Listener: Pilot 00{pilot[1] if pilot else 1}"
+        header = ["-" * 60, "  Gamelog", listener, "  Session Started: 2026.10.25 19:51:45", "-" * 60]
+        path = self.folder / name
+        path.parent.mkdir(exist_ok=True)
+        path.write_bytes("\r\n".join([*header, *lines, ""]).encode())
+        then = time.time() - minutes_ago * 60
+        os.utime(path, (then, then))
+        return path
+
+    def write_logs(self, count: int) -> list[Path]:
+        return [self.write_log(f"20261025_195145_9000000{n}.txt") for n in range(1, count + 1)]
+
+    def play_on(self, path: Path):
+        """Write to a log as a running game does."""
+        with path.open("ab") as file:
+            file.write(b"[ 2026.10.25 22:00:00 ] (notify) Still playing\r\n")
+
+    def open_upload(self, date: str = "2026-10-25"):
+        self.page.goto(self.live_server_url + reverse("fightlog:upload"))
+        self.page.fill("#from", date)
+        self.page.fill("#to", date)
+
+    def open_with_stopped_clock(self):
+        self.page.clock.install()
+        self.open_upload()
+        self.page.clock.pause_at(time.time() + 3600)
+
+    def tick(self, seconds: float):
+        """Let time pass on the page, up to one round of requests, and wait for their answers."""
+        self.page.clock.fast_forward(int(seconds * 1000))
+        self.page.wait_for_timeout(100)
+        while self.answered < len(self.asked):
+            self.page.wait_for_timeout(10)
+        self.page.wait_for_timeout(50)
+
+    def pick(self, *paths, selector: str = "#file-input"):
+        """Choose files as in the browser's dialog. set_input_files sends a change event even if nothing changed."""
+        cdp = self.page.context.new_cdp_session(self.page)
+        root = cdp.send("DOM.getDocument")["root"]["nodeId"]
+        node = cdp.send("DOM.querySelector", {"nodeId": root, "selector": selector})["nodeId"]
+        cdp.send("DOM.setFileInputFiles", {"nodeId": node, "files": [str(path) for path in paths]})
+        cdp.detach()
+
+    def drop(self, *paths):
+        """Drop files or folders from outside the browser."""
+        box = self.page.locator("#dropzone").bounding_box()
+        spot = {"x": box["x"] + box["width"] / 2, "y": box["y"] + 10}
+        data = {"items": [], "files": [str(path) for path in paths], "dragOperationsMask": 1}
+        cdp = self.page.context.new_cdp_session(self.page)
+        for event in ("dragEnter", "dragOver", "drop"):
+            cdp.send("Input.dispatchDragEvent", {"type": event, "data": data, **spot})
+        cdp.detach()
+
+    def wait_for_counts(self, **expected):
+        self.page.wait_for_function(COUNTS_JS, arg=expected)
+
+    def statuses(self) -> dict[str, str]:
+        rows = self.page.locator("#upload-table tbody tr").all()
+        return {Path(row.locator("td").nth(0).inner_text()).name: row.locator("td").nth(2).inner_text() for row in rows}
+
+    def process(self, *logs, build: bool = True):
+        with OneRequestAtATime.lock, offline():
+            for log in logs:
+                for fight_id in ingest.process_log(log):
+                    if build:
+                        rebuild_fight(fight_id)
+
+    def expect_errors(self):
+        """Forget the errors a test caused on purpose."""
+        self.assertTrue(self.js_errors)
+        self.js_errors.clear()
+        self.failed_responses.clear()
+
+    def test_a_log_with_only_damage_lines_is_english(self):
+        tagged = self.fixture_lines(">to</font>")[:40]
+        plain = [re.sub("<[^>]*>", "", line) for line in tagged]
+        german = [line.replace(">to<", ">an<").replace("- Hits", "- Trifft") for line in tagged]
+        files = [
+            self.write_log("20261025_195145_90000001.txt", tagged),
+            self.write_log("20261025_195145_90000006.txt", plain),
+            self.write_log("20261025_195145_90000007.txt", german),
+        ]
+        self.open_upload()
+        self.pick(*files)
+        self.page.wait_for_function(LOOKED_AT_JS, arg=3)
+        self.assertEqual(
+            self.statuses(),
+            {
+                "20261025_195145_90000001.txt": "Queued for processing.",
+                "20261025_195145_90000006.txt": "Queued for processing.",
+                "20261025_195145_90000007.txt": "Skipped: not an English client log",
+            },
+        )
+        self.assertEqual(
+            sorted(self.page.locator("#upload-table tbody td:nth-child(2)").all_inner_texts()),
+            ["Pilot 001", "Pilot 006", "Pilot 007"],
+        )
+        self.assertIn(
+            "3 files looked at · 1 skipped: 1 was refused (see the list)", self.page.inner_text("#upload-summary")
+        )
+
+    def test_a_log_the_game_writes_to_while_it_is_sent(self):
+        path = self.write_log("20261025_195145_90000001.txt")
+        picked = path.read_bytes()
+        self.page.add_init_script(GATE_JS)
+        self.open_upload()
+        self.pick(path)
+        self.page.wait_for_function("window.sent.length === 1")
+        self.play_on(path)
+        self.page.evaluate("window.openGate()")
+        self.page.wait_for_function("!document.querySelector('#upload-table').textContent.includes('Uploading')")
+        self.assertEqual(self.statuses(), {path.name: "Queued for processing."})
+        with OneRequestAtATime.lock:
+            log = CombatLog.objects.get()
+            self.assertEqual(log.raw_bytes(), picked)
+            self.assertEqual(log.uploads.get().original_filename, path.name)
+
+    def test_a_log_the_game_writes_to_before_its_turn(self):
+        names = [f"20261025_195145_9000000{n}.txt" for n in range(1, 5)]
+        files = [self.write_log(name, minutes_ago=ago) for name, ago in zip(names, (30, 40, 10, 20))]
+        self.page.add_init_script(GATE_JS)
+        self.open_upload()
+        self.pick(*files)
+        self.page.wait_for_function("window.sent.length === 2")
+        self.play_on(files[1])
+        # The latest two first, in either order, and the others aren't read before their turn.
+        self.assertCountEqual(self.page.evaluate("window.sent"), names[2:])
+        self.assertEqual(self.page.evaluate("window.reads"), 2)
+        self.assertIn("4 files looked at · 0 skipped · 2 waiting", self.page.inner_text("#upload-summary"))
+        self.page.evaluate("window.openGate()")
+        self.page.wait_for_function(
+            "(n) => document.querySelectorAll('#upload-table tbody tr').length === n"
+            " && !document.querySelector('#upload-table').textContent.includes('Uploading')",
+            arg=4,
+        )
+        statuses = self.statuses()
+        problem = statuses.pop(names[1])
+        self.assertEqual(set(statuses.values()), {"Queued for processing."})
+        self.assertIn("this file changed after you picked it (is the game still running?). Pick it again.", problem)
+        self.assertIn("3 uploaded · 1 failed", self.page.inner_text("#upload-summary"))
+        self.pick(files[1])
+        self.wait_for_counts(sent=4)
+        self.assertEqual(self.page.evaluate("window.sent.slice(2)"), names[:2])
+
+    def test_an_upload_the_server_never_gets(self):
+        path = self.write_log("20261025_195145_90000001.txt")
+        self.open_upload()
+        self.page.route("**/api/logs/", lambda route: route.abort())
+        self.pick(path)
+        self.page.wait_for_selector("#upload-table .text-danger")
+        self.assertEqual(
+            self.statuses(), {path.name: "Upload failed: the server couldn't be reached. Pick the file again."}
+        )
+        self.expect_errors()
+        # An error page instead of an answer.
+        self.page.unroute("**/api/logs/")
+        answers = ["<h1>Bad Gateway</h1>", '{"error": "bad gateway"}', "null"]
+        self.page.route("**/api/logs/", lambda route: route.fulfill(status=502, body=answers.pop(0)))
+        for failed in (2, 3, 4):
+            self.pick(path)
+            self.wait_for_counts(failed=failed)
+            self.assertIn(f"0 uploaded · {failed} failed", self.page.inner_text("#upload-summary"))
+            self.assertRegex(
+                self.page.inner_text("#upload-table tbody tr:first-child"),
+                r"Upload failed: HTTP 502\. .* pick the file again",
+            )
+            self.expect_errors()
+        self.page.unroute("**/api/logs/")
+        self.pick(path)
+        self.page.wait_for_selector("#upload-table >> text=Queued for processing.")
+
+    def test_a_file_outside_the_dates_can_be_picked_again(self):
+        path = self.write_log("logs/20261025_195145_90000001.txt")
+        for selector, picked in (("#file-input", path), ("#folder-input", path.parent)):
+            with self.subTest(selector):
+                self.open_upload("2026-10-26")
+                self.pick(picked, selector=selector)
+                self.wait_for_counts(seen=1)
+                self.assertIn(
+                    "1 file looked at · 1 skipped: 1 was outside the chosen dates · 0 uploaded",
+                    self.page.inner_text("#upload-summary"),
+                )
+                self.assertEqual(
+                    self.page.inner_text("#upload-hint"),
+                    "1 file is outside the chosen dates. To upload it, widen the dates and pick it again.",
+                )
+                self.page.click("[data-days='0']")
+                self.pick(picked, selector=selector)
+                self.wait_for_counts(seen=2, sent=1)
+                self.assertIn("2 files looked at", self.page.inner_text("#upload-summary"))
+                self.assertTrue(self.page.is_hidden("#upload-hint"))
+
+    def test_a_dropped_folder(self):
+        no_combat = ["[ 2026.10.25 20:00:00 ] (notify) Nothing happened"]
+        good = [
+            self.write_log("Gamelogs/20261025_195145_90000001.txt"),
+            self.write_log("Gamelogs/old/20261025_195145_90000006.txt"),
+        ]
+        self.write_log("Gamelogs/20261001_195145_90000001.txt")
+        self.write_log("Gamelogs/old/20261002_195145_90000001.txt")
+        self.write_log("Gamelogs/20261025_195146_90000001.txt", no_combat)
+        self.write_log("Gamelogs/notes.doc")
+        # Its date is in the file, not in its name.
+        single = self.write_log("mine.txt")
+        self.open_upload()
+        self.drop(self.folder / "Gamelogs", single)
+        self.page.wait_for_function(LOOKED_AT_JS, arg=7)
+        self.assertEqual(
+            self.page.inner_text("#upload-summary"),
+            "7 files looked at · 4 skipped: 2 were outside the chosen dates, "
+            "2 have no combat lines or aren't gamelogs · 3 uploaded · 0 processed",
+        )
+        self.assertEqual(
+            self.page.inner_text("#upload-hint"),
+            "2 files are outside the chosen dates. To upload them, widen the dates and pick them again.",
+        )
+        self.assertEqual(set(self.statuses()), {path.name for path in (*good, single)})
+
+    def test_dropped_files_that_cannot_be_read(self):
+        self.open_upload()
+        self.page.evaluate(UNREADABLE_JS)
+        self.drop(self.write_log("Gamelogs/20261025_195145_90000001.txt"))
+        self.page.wait_for_function("() => document.querySelectorAll('#upload-table tbody tr').length === 2")
+        self.assertEqual(
+            self.statuses(),
+            {
+                "20261025_195145_90000001.txt": "Upload failed: this file couldn't be read. Pick it again.",
+                "locked": "This folder couldn't be read to the end. Pick it again.",
+            },
+        )
+
+    def test_waiting_logs_share_their_requests(self):
+        self.open_with_stopped_clock()
+        self.pick(*self.write_logs(5))
+        self.wait_for_counts(sent=5)
+        for _ in range(30):
+            self.tick(2)
+        # One log alone used to ask 30 times.
+        self.assertLess(len(self.asked), 10)
+        # A new log is asked for soon, however long the others have been waiting.
+        before = len(self.asked)
+        self.pick(self.write_log("20261025_195145_90000009.txt"))
+        self.wait_for_counts(sent=6)
+        self.tick(2)
+        self.assertEqual(len(self.asked), before + 1)
+
+        logs = list(CombatLog.objects.order_by("pk"))
+        self.process(*logs[:1], build=False)
+        self.tick(30)
+        self.assertIn("(building…)", self.page.inner_text("#upload-table"))
+        self.assertIn("0 processed", self.page.inner_text("#upload-summary"))
+        self.process(*logs)
+        self.tick(2)
+        self.assertEqual(set(self.statuses().values()), {"Parsed"})
+        self.assertNotIn("building", self.page.inner_text("#upload-table"))
+        for row in self.page.locator("#upload-table tbody tr").all():
+            self.assertEqual(row.locator("a[href*='/fight/']").count(), Fight.objects.count())
+        self.assertIn("6 processed", self.page.inner_text("#upload-summary"))
+        done = len(self.asked)
+        for _ in range(3):
+            self.tick(30)
+        self.assertEqual(len(self.asked), done)
+
+    def test_a_log_that_is_never_done(self):
+        self.open_with_stopped_clock()
+        path = self.write_log("20261025_195145_90000001.txt")
+        self.pick(path)
+        self.wait_for_counts(sent=1)
+        minutes = 0
+        while minutes < 30 and self.statuses()[path.name] == "Queued for processing.":
+            self.tick(30)
+            minutes += 0.5
+        self.assertEqual(self.statuses()[path.name], "Still processing, see My logs")
+        self.assertTrue(15 <= minutes <= 20, minutes)
+        link = self.page.locator("#upload-table a")
+        self.assertEqual(link.get_attribute("href"), reverse("fightlog:my_logs"))
+        given_up = len(self.asked)
+        self.tick(30)
+        self.assertEqual(len(self.asked), given_up)
+        # Picking a file again starts over.
+        self.pick(path)
+        self.wait_for_counts(sent=2)
+        self.process(CombatLog.objects.get())
+        self.tick(2)
+        self.assertEqual(self.page.locator("#upload-table .text-success").inner_text(), "Parsed")
+
+    def test_requests_that_fail_and_logs_that_are_gone(self):
+        self.open_with_stopped_clock()
+        paths = self.write_logs(3)
+        self.pick(*paths)
+        self.wait_for_counts(sent=3)
+        answers = [lambda route: route.fulfill(status=500, json={"logs": []}), lambda route: route.abort()]
+        self.page.route("**/api/logs/*/*", lambda route: answers.pop()(route) if answers else route.continue_())
+        for _ in range(2):
+            self.tick(30)
+        self.assertEqual(answers, [])
+        self.assertEqual(set(self.statuses().values()), {"Queued for processing."})
+        self.expect_errors()
+
+        logs = {log.listener_character_id: log for log in CombatLog.objects.all()}
+        with OneRequestAtATime.lock:
+            curation.delete_log(logs[90000002], self.user)
+        self.process(logs[90000001], logs[90000003])
+        self.tick(30)
+        self.assertEqual([self.statuses()[path.name] for path in paths], ["Parsed", "This log was deleted", "Parsed"])
+        done = len(self.asked)
+        self.tick(30)
+        self.assertEqual(len(self.asked), done)
+
+    def test_more_logs_than_one_request_takes(self):
+        with mock.patch("fightlog.views.upload.MAX_STATUS_LOGS", 2):
+            self.open_with_stopped_clock()
+            self.pick(*self.write_logs(5))
+            self.wait_for_counts(sent=5)
+            self.process(*CombatLog.objects.all())
+            self.tick(2)
+        self.assertEqual(set(self.statuses().values()), {"Parsed"})
+        self.assertEqual(len(self.asked), 3)

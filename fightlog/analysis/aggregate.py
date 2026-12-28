@@ -370,6 +370,16 @@ def _cell_states(r: dict) -> dict:
     return states
 
 
+def _perspective_keys(participants: dict[str, dict], perspective: Perspective) -> set[str]:
+    """The actors that a perspective stands for: a side's, one pilot, or a log's listener."""
+    if perspective.kind == "side":
+        sides = {key: info.get("side") for key, info in participants.items()}
+        return {key for key, side in sides.items() if side is not None and str(side) == perspective.value}
+    if perspective.kind == "log":
+        return {participants.get(f"__log:{perspective.value}", {}).get("key")}
+    return {perspective.value}
+
+
 def drilldown(
     store,
     participants: dict[str, dict],
@@ -381,23 +391,37 @@ def drilldown(
     limit: int = 500,
     offset: int = 0,
     log_names: dict | None = None,
+    perspective: Perspective | None = None,
+    window: tuple[int, int] | None = None,
 ) -> dict:
+    """The events from ``start`` to ``end``, inclusive: those the pilot ``key`` is part of, or else the ``perspective``.
+
+    With the perspective, logs and window given to ``aggregate``, they hold all that its timeline counts in that time.
+    """
     actors = store.actors
     alias = [participants.get(a["key"], {}).get("alias", a["key"]) for a in actors]
+    whose = {key} if key else None  # None: everyone's
+    if perspective is not None and not key:
+        whose = _perspective_keys(participants, perspective)
+        if perspective.kind == "log":
+            active_logs = {log_id for log_id in active_logs if str(log_id) == perspective.value}
     out = []
     total = 0
     seen = set()
     for t, kind, src, tgt, module, amount, quality, flags, line_no, log_id, dup in store.rows():
-        if log_id not in active_logs or t < start or t > end:
+        if log_id not in active_logs or (window is not None and not window[0] <= t <= window[1]):
             continue
-        if kinds and kind not in kinds:
-            continue
-        if key and alias[src] != key and alias[tgt] != key:
-            continue
+        # The copies of an event can be seconds apart. It is in the bucket of the first, as in the timeline.
         if dup >= 0:
             if dup in seen:
                 continue
             seen.add(dup)
+        if t < start or t > end:
+            continue
+        if kinds and kind not in kinds:
+            continue
+        if whose is not None and alias[src] not in whose and alias[tgt] not in whose:
+            continue
         total += 1
         if total <= offset or len(out) >= limit:
             continue

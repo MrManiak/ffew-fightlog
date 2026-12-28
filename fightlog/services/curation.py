@@ -1,11 +1,11 @@
 """Curation actions with history (technical plan §4.4 and §8)."""
 
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 from datetime import timezone as dt_timezone
 
 from django.db import transaction
-from django.db.models import Count
+from django.db.models import Count, Q
 from django.utils import timezone
 
 from fightlog import app_settings
@@ -29,7 +29,7 @@ from fightlog.models import (
     Tag,
 )
 
-from .fights import bump_versions, queue_rebuilds, record_change
+from .fights import bump_versions, editable_fights, queue_rebuilds, record_change
 from .rebuild import friendly_groups
 
 # The only fight columns a merge writes to the survivor: a delete made meanwhile must stand.
@@ -44,6 +44,9 @@ MERGED_FIELDS = [
     "is_curated",
     "updated_at",
 ]
+NEARBY = timedelta(hours=6)  # how far away a fight may be to be offered for a merge or a move
+MAX_NEARBY = 20
+MAX_APART = timedelta(hours=24)  # the timeline has a point for every few seconds from the first event to the last
 
 
 def _lock(model, *pks: int) -> set[int]:
@@ -69,6 +72,37 @@ def _side_for_order(fight: Fight, order: int, name: str | None = None) -> Side:
         default = "Friendly" if order == 0 else ("Hostile" if order == 1 else f"Hostile {order}")
         side = Side.objects.create(fight=fight, order=order, is_friendly=order == 0, name=name or default)
     return side
+
+
+def _apart(fight: Fight, other: Fight) -> timedelta:
+    """The time between two fights, zero if they overlap."""
+    return max(other.start_at - fight.end_at, fight.start_at - other.end_at, timedelta())
+
+
+def _halves(fight: Fight) -> set[int]:
+    """The fights that a split has cut this one off from. The user may want to undo that."""
+    splits = fight.changes.filter(action=FightChange.Action.SPLIT).values_list("details", flat=True)
+    halves = {details.get("new_fight") or details.get("from_fight") for details in splits}
+    return halves | set(FightRedirect.objects.filter(old_id__in=halves).values_list("fight", flat=True))
+
+
+def is_too_far(fight: Fight, other: Fight) -> bool:
+    """Whether two fights are too far apart to be merged, or for a log to move from one to the other."""
+    return _apart(fight, other) > MAX_APART and other.pk not in _halves(fight)
+
+
+def nearby_fights(fight: Fight, user) -> list[Fight]:
+    """The fights this one can be merged with, or a log of it moved to: those nearby, the nearest first, and always
+    the other halves of a split."""
+    halves = _halves(fight)
+    near = Q(start_at__lte=fight.end_at + NEARBY, end_at__gte=fight.start_at - NEARBY)
+    fights = editable_fights(user).exclude(pk=fight.pk).filter(near | Q(pk__in=halves))
+
+    def distance(other: Fight) -> tuple:
+        return _apart(fight, other), abs(other.start_at - fight.start_at), other.pk
+
+    found = sorted(fights.only("title", "start_at", "end_at"), key=distance)
+    return [other for n, other in enumerate(found) if n < MAX_NEARBY or other.pk in halves]
 
 
 def merge_fights(fights: list[Fight], user=None) -> Fight:
@@ -256,6 +290,19 @@ def set_system(fight: Fight, system_name: str, user) -> bool:
     return True
 
 
+def reset_system(fight: Fight, user) -> bool:
+    """Have the next rebuild find the system by itself again. False when nobody had set it."""
+    with transaction.atomic():
+        _lock_or_fail(Fight, fight.pk)
+        by_hand = Fight.objects.filter(pk=fight.pk, system_source=Fight.SystemSource.MANUAL)
+        if not by_hand.update(system=None, system_source=Fight.SystemSource.NONE):
+            return False
+        record_change(fight, user, FightChange.Action.SYSTEM, system="automatic")
+        bump_versions([fight.pk])
+    queue_rebuilds([fight.pk], countdown=1)
+    return True
+
+
 @dataclass
 class SideGroup:
     """Pilots who are placed on a side together: an alliance, else a corporation."""
@@ -373,6 +420,23 @@ def attribute(fight: Fight, actor_key: str, pilot_key: str, user) -> bool:
             defaults={"participant_key": pilot_key, "user": user},
         )
         record_change(fight, user, FightChange.Action.ATTRIBUTE, actor=actor_key, pilot=pilot_key)
+        bump_versions([fight.pk])
+    queue_rebuilds([fight.pk], countdown=1)
+    return True
+
+
+def reset_attribution(fight: Fight, actor_key: str, user) -> bool:
+    """Forget which pilot a curator chose for an actor. False when there is no such choice."""
+    parsed = parse_ship_only_key(actor_key)
+    if not parsed:
+        return False
+    log_id, polarity, label = parsed
+    with transaction.atomic():
+        _lock_or_fail(Fight, fight.pk)
+        chosen = AttributionOverride.objects.filter(fight=fight, log_id=log_id, polarity=polarity, raw_label=label)
+        if not chosen.delete()[0]:
+            return False
+        record_change(fight, user, FightChange.Action.ATTRIBUTE, actor=actor_key, pilot="automatic")
         bump_versions([fight.pk])
     queue_rebuilds([fight.pk], countdown=1)
     return True

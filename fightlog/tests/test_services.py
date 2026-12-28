@@ -1,5 +1,6 @@
 """Services: ingest, clustering, rebuild helpers, curation, zKillboard, Discord, ESI resolution."""
 
+import gzip
 import time
 from datetime import datetime, timedelta
 from datetime import timezone as dt_timezone
@@ -32,9 +33,11 @@ from fightlog.models import (
     SolarSystem,
 )
 from fightlog.services import curation, discord, ingest, resolve, zkb
+from fightlog.services.analysis import analysis, clear_lru
 from fightlog.services.fights import can_edit, is_kept_when_empty
 from fightlog.services.rebuild import fleet_periods, mark_stale, rebuild_fight, system_from_logs
 
+from .test_deletion import combat_log
 from .test_parser import DMG_IN, DMG_OUT, log_text
 from .utils import (
     FIVE_LOGS,
@@ -86,6 +89,23 @@ class IngestTest(TestCase):
         self.assertEqual((dup.status, dup.log), ("duplicate", first.log))
         self.assertEqual(CombatLogUpload.objects.filter(log=first.log).count(), 2)
         self.assertEqual(first.log.uploader, self.user)
+
+    def test_the_same_log_twice_at_the_same_moment(self):
+        data, name = fixture_bytes(SAMPLE_LOG), "20261025_195145_90000001.txt"
+        compress, others = gzip.compress, []
+
+        def upload_in_between(content):
+            """The other copy is stored after this one was looked for and before it is stored itself."""
+            if not others:
+                others.append(None)
+                others[0] = ingest.accept_upload(self.user, name, data)
+            return compress(content)
+
+        with mock.patch("fightlog.services.ingest.gzip.compress", upload_in_between):
+            result = ingest.accept_upload(self.user, name, data)
+        self.assertEqual(others[0].status, "accepted")
+        self.assertEqual((result.status, result.log), ("duplicate", others[0].log))
+        self.assertEqual(CombatLogUpload.objects.count(), 1)
 
     def test_supersede_by_byte_prefix(self):
         data = fixture_bytes(SAMPLE_LOG)
@@ -212,6 +232,10 @@ class UploadAgainTest(TestCase):
 class ClusteringTest(TestCase):
     def setUp(self):
         self.user = fleet_owner()
+        # Analyses are cached by the fight's number and version, which other tests use again.
+        for clear in (cache.clear, clear_lru):
+            clear()
+            self.addCleanup(clear)
 
     def upload(self, data, name):
         log = ingest.accept_upload(self.user, name, data).log
@@ -246,6 +270,36 @@ class ClusteringTest(TestCase):
         self.assertEqual(Fight.objects.count(), 1)
         self.assertEqual(FightRedirect.objects.count(), 1)
         self.assertTrue(b)
+
+    def test_a_merge_of_fights_hours_apart(self):
+        """Another fight in between stays apart, and so do its late logs."""
+        stretches = [(clock, "A[X](Rifter)") for clock in ("17:19:", "20:19:", "22:49:")]
+        log = self.upload(combat_log("Pilot 001", *stretches), "20261025_195145_90000001.txt")
+        first, between, last = Fight.objects.order_by("start_at")
+        merged = curation.merge_fights([first, last], self.user)
+        self.assertEqual((merged.start_at, merged.end_at), (first.start_at, last.end_at))
+        for n, clock in ((6, "20:19:"), (7, "22:49:"), (13, "22:30:"), (70, "21:40:")):
+            name = "Pilot 072" if n == 70 else f"Pilot {n:03d}"
+            self.upload(combat_log(name, (clock, "A[X](Rifter)")), f"20261025_195145_{90000000 + n}.txt")
+        logs = {
+            fight: set(fight.engagements.values_list("log__listener_name", flat=True)) for fight in (merged, between)
+        }
+        # Pilot 013's log is 19 minutes from the merged fight's nearest one. Nothing was going on around Pilot 072's.
+        self.assertEqual(logs, {merged: {"Pilot 001", "Pilot 007", "Pilot 013"}, between: {"Pilot 001", "Pilot 006"}})
+        alone = Fight.objects.exclude(pk__in=[merged.pk, between.pk]).get()
+        self.assertEqual(alone.engagements.get().log.listener_name, "Pilot 072")
+        with offline(zkb=True):
+            rebuild_fight(merged.pk)
+            zkb.link_fight(merged)
+            mark_stale([merged.pk])
+            rebuild_fight(merged.pk)
+        merged.refresh_from_db()
+        self.assertEqual((merged.start_at, merged.end_at), (first.start_at, last.end_at))
+        shown = analysis(merged, {log.pk}, None, 10, False)
+        self.assertEqual((shown["start"], shown["end"]), (merged.start_at.timestamp(), merged.end_at.timestamp()))
+        self.assertTrue(curation.split_fight(merged, between.start_at, self.user))
+        merged.refresh_from_db()
+        self.assertEqual(merged.end_at, first.end_at)
 
     def test_observer_logs_join_by_time(self):
         self.upload(pvp_log("Pilot 001"), "20261025_201900_90000001.txt")
@@ -512,7 +566,7 @@ class ZkbTest(TestCase):
         participants = {a.get("character_id") for k in kms for a in k["attackers"]} - {None}
         start = datetime(2026, 10, 25, 20, 19, 25, tzinfo=dt_timezone.utc)
         end = datetime(2026, 10, 25, 20, 41, 20, tzinfo=dt_timezone.utc)
-        core, related, system = zkb.select_kills(kms, participants, start, end)
+        core, related, system = zkb.select_kills(kms, participants, [(start, end)])
         self.assertEqual(system, 31001176)
         self.assertTrue(core)
         self.assertTrue(related)

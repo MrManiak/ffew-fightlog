@@ -4,13 +4,15 @@ from datetime import timedelta
 from unittest import mock
 
 from django.contrib.auth.models import Permission, User
-from django.test import TestCase
+from django.core.management import call_command
+from django.db.models import F
+from django.test import TestCase, TransactionTestCase
 from django.urls import reverse
 from django.utils import timezone
 
 from fightlog import app_settings, tasks
 from fightlog.locks import LockBusy, cache_lock
-from fightlog.models import CombatLog, DiscordPost, DiscordWebhook, Engagement, Fight, FightChange
+from fightlog.models import CombatLog, CombatLogUpload, DiscordPost, DiscordWebhook, Engagement, Fight, FightChange
 from fightlog.services import curation, deletion, ingest, zkb
 from fightlog.services.fights import can_edit, can_view
 from fightlog.services.rebuild import FightRebuilder, rebuild_fight
@@ -203,6 +205,34 @@ class LateUploadTest(DeletionTestCase):
         bridge = self.upload(combat_log("Pilot 007", (EARLY, ENEMY_A), (EARLY, "C[Z](Rifter)")), 90000007)
         self.assertEqual(Fight.objects.count(), 3)
         self.assertTrue(Engagement.objects.get(log=bridge).fight.is_deleted)
+
+    def test_a_log_in_a_long_break_of_a_merged_fight(self):
+        merged = curation.merge_fights([self.early, self.late], self.user)
+        between = "21:30:"
+        for deleted in (False, True):
+            if deleted:
+                self.delete(merged)
+            # Not a part of it, or it would be hidden and purged with a deleted fight.
+            log = self.upload(combat_log("Pilot 007", (between, ENEMY_A)), 90000007)
+            fight = log.engagements.get().fight
+            self.assertNotEqual(fight, merged)
+            self.assertFalse(fight.is_deleted)
+            if not deleted:
+                curation.delete_log(log, self.user)
+        # A fight that was going on then gets it, also when that one is deleted.
+        self.delete(fight)
+        log = self.upload(combat_log("Pilot 008", (between, ENEMY_A)), 90000008)
+        self.assertEqual(log.engagements.get().fight, fight)
+
+    def test_a_visible_fight_wins_in_a_short_break_too(self):
+        later, between = [
+            self.upload(combat_log(f"Pilot {n:03}", (clock, ENEMY_A)), 90000000 + n).engagements.get().fight
+            for n, clock in ((8, "20:40:"), (9, "20:30:"))
+        ]
+        merged = curation.merge_fights([self.early, later], self.user)
+        self.delete(between)
+        log = self.upload(combat_log("Pilot 007", ("20:30:", ENEMY_A)), 90000007)
+        self.assertEqual(log.engagements.get().fight, merged)
 
     def test_an_observer_log_is_placed_by_time_even_when_its_fight_is_deleted(self):
         name = FIVE_LOGS[4]
@@ -508,9 +538,10 @@ class DeletionViewTest(ViewTestCase):
         self.assertEqual(self.client.post(url, {"title": "x"}).status_code, 403)
         # A deleted fight isn't offered as a merge or move target, and is refused as one.
         self.assertNotIn(self.fight, self.client.get(other.get_absolute_url()).context["other_fights"])
-        merge = self.client.post(reverse("fightlog:edit", args=[other.pk, "merge"]), {"other": self.fight.pk})
-        self.assertEqual(merge.status_code, 403)
-        self.assertTrue(Fight.objects.filter(pk=self.fight.pk).exists())
+        url = reverse("fightlog:edit", args=[other.pk, "merge"])
+        merge = self.client.post(url, {"other": self.fight.pk}, follow=True)
+        self.assertContains(merge, f"Fight #{self.fight.pk} is deleted. Restore it first.")
+        self.assertEqual(Fight.objects.filter(pk__in=[self.fight.pk, other.pk]).count(), 2)
         webhook = DiscordWebhook.objects.create(name="ops", url="https://discord.invalid/1")
         post = self.client.post(reverse("fightlog:discord", args=[self.fight.pk]), {"webhook": webhook.pk})
         self.assertEqual(post.status_code, 404)
@@ -584,6 +615,80 @@ class DeletionViewTest(ViewTestCase):
     def test_help_explains_deleted_fights(self):
         self.login(self.member)
         self.assertContains(self.client.get(reverse("fightlog:help")), "For 7 days a curator can still restore it")
+
+
+class DeletedAccountTest(DeletionTestCase):
+    """A log stays when an account that uploaded it is deleted in Auth."""
+
+    @classmethod
+    def setUpTestData(cls):
+        super().setUpTestData()
+        cls.others = [make_user(f"fc{n}", permissions=ALL_PERMS) for n in range(2)]
+        for user in cls.others:
+            data = combat_log("Pilot 006", (EARLY, ENEMY_A))
+            again = ingest.accept_upload(user, "20261025_195145_90000006.txt", data)
+            assert (again.status, again.log) == ("duplicate", cls.single)
+
+    def assert_all_still_works(self):
+        self.assertEqual(CombatLogUpload.objects.filter(log=self.single, user=None).count(), 2)
+        self.client.force_login(self.user)
+        page = self.client.get(self.early.get_absolute_url())
+        self.assertContains(page, "Pilot 001, deleted user, deleted user")
+        for name, found in (("owner", True), ("fc0", False)):
+            fights = self.client.get(reverse("fightlog:index"), {"uploader": name})
+            self.assertEqual(self.early.title in fights.content.decode(), found, name)
+        with (
+            mock.patch.object(ingest, "process_log", side_effect=RuntimeError("broken")),
+            self.assertLogs("extensions.fightlog", "ERROR"),
+        ):
+            tasks.process_log(self.single.pk)
+        self.assertEqual(self.user.notification_set.get().title, "Fight log processing failed")
+
+    def test_two_uploaders_of_a_log_deleted_one_after_the_other(self):
+        for user in self.others:
+            user.delete()
+        self.assert_all_still_works()
+
+    def test_two_uploaders_of_a_log_deleted_together(self):
+        User.objects.filter(pk__in=[user.pk for user in self.others]).delete()
+        self.assert_all_still_works()
+
+    def test_uploaders_are_listed_in_the_order_they_uploaded(self):
+        """MariaDB lists them by account when nothing else is asked for, deleted ones first."""
+        last = CombatLogUpload.objects.filter(log=self.single, user=self.others[1])
+        last.update(uploaded_at=F("uploaded_at") - timedelta(hours=1))
+        self.client.force_login(self.user)
+        self.assertContains(self.client.get(self.early.get_absolute_url()), "fc1 main, Pilot 001, fc0 main")
+
+    def test_the_uploader_of_record_is_the_first_one_left(self):
+        self.assertEqual(self.single.uploader, self.user)
+        self.user.delete()
+        self.assertEqual(self.single.uploader, self.others[0])
+        self.assertTrue(can_edit(self.others[0], self.early))
+        User.objects.filter(pk__in=[user.pk for user in self.others]).delete()
+        self.assertIsNone(self.single.uploader)
+
+
+class UploadMigrationTest(TransactionTestCase):
+    """Forward from the version in which every upload needed an account, and back, as uninstalling does too."""
+
+    serialized_rollback = True
+
+    def test_uploads_go_to_a_shared_user(self):
+        self.addCleanup(call_command, "migrate", "fightlog", verbosity=0)
+        logs = [CombatLog.objects.create(listener_name=name, sha256=name, raw_gz=b"") for name in "ab"]
+        for log in (logs[0], logs[0], logs[1]):
+            CombatLogUpload.objects.create(log=log)
+        call_command("migrate", "fightlog", "0006", verbosity=0)
+        uploads = CombatLogUpload.objects.order_by("log").values_list("log", "user__username")
+        self.assertEqual(list(uploads), [(log.pk, "deleted") for log in logs])
+        somebody = User.objects.create_user("somebody")
+        CombatLogUpload.objects.create(log=logs[0], user=somebody)
+        call_command("migrate", "fightlog", verbosity=0)
+        self.assertEqual(
+            sorted(CombatLogUpload.objects.values_list("log", "user"), key=str),
+            sorted([(logs[0].pk, None), (logs[0].pk, somebody.pk), (logs[1].pk, None)], key=str),
+        )
 
 
 class AdminTest(DeletionTestCase):
