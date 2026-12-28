@@ -33,7 +33,7 @@ from fightlog.models import (
     SolarSystem,
 )
 from fightlog.services import curation, discord, ingest, resolve, zkb
-from fightlog.services.analysis import analysis
+from fightlog.services.analysis import analysis, clear_lru
 from fightlog.services.fights import can_edit, is_kept_when_empty
 from fightlog.services.rebuild import fleet_periods, mark_stale, rebuild_fight, system_from_logs
 
@@ -232,6 +232,10 @@ class UploadAgainTest(TestCase):
 class ClusteringTest(TestCase):
     def setUp(self):
         self.user = fleet_owner()
+        # Analyses are cached by the fight's number and version, which other tests use again.
+        for clear in (cache.clear, clear_lru):
+            clear()
+            self.addCleanup(clear)
 
     def upload(self, data, name):
         log = ingest.accept_upload(self.user, name, data).log
