@@ -1,5 +1,6 @@
 from datetime import datetime
 from datetime import timezone as dt_timezone
+from functools import wraps
 
 from django.contrib import messages
 from django.contrib.auth.decorators import login_required, permission_required
@@ -42,9 +43,23 @@ def _parse_dt(value: str) -> datetime | None:
     return None
 
 
+def _gone_is_404(view):
+    """An edit can wait for another one that deletes or merges what it is about. Then it finds nothing to change."""
+
+    @wraps(view)
+    def wrapper(*args, **kwargs):
+        try:
+            return view(*args, **kwargs)
+        except (Fight.DoesNotExist, CombatLog.DoesNotExist, Engagement.DoesNotExist) as ex:
+            raise Http404(str(ex)) from ex
+
+    return wrapper
+
+
 @login_required
 @permission_required("fightlog.basic_access")
 @require_POST
+@_gone_is_404
 def edit(request, fight_id: int, action: str):
     fight = get_object_or_404(Fight, pk=fight_id)
     if not can_view(request.user, fight):
@@ -92,12 +107,11 @@ def edit(request, fight_id: int, action: str):
         curation.set_excluded(fight, log, action == "exclude", post.get("reason", ""), user)
     elif action == "split":
         at = _parse_dt(post.get("at", ""))
-        if at is None or not fight.start_at < at < fight.end_at:
-            messages.error(request, "Pick a split time inside the fight.")
-        else:
-            target_fight = fight
-            new = curation.split_fight(fight, at, user)
+        new = curation.split_fight(fight, at, user) if at and fight.start_at < at < fight.end_at else None
+        if new:
             messages.success(request, f"Split off fight #{new.pk}.")
+        else:
+            messages.error(request, "Pick a split time inside the fight.")
     elif action == "merge":
         other = get_object_or_404(Fight, pk=post.get("other"))
         if not can_edit(user, other):

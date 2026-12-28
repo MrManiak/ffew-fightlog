@@ -832,12 +832,12 @@ class KillOwnerTest(KillsTestCase):
     def test_an_empty_half_gets_no_kills(self):
         fight = self.one_fight("20:10")
         self.link(fight, t201003=CORE)
-        new = self.split(fight, "20:30")
-        self.assertEqual((self.times(fight), self.times(new)), (["20:10:03"], []))
+        self.assertIsNone(self.split(fight, "20:30"))  # nothing to split off
+        self.assertEqual(self.times(fight), ["20:10:03"])
         moved = self.split(fight, "20:05")
         self.assertEqual((self.times(fight), self.times(moved)), ([], ["20:10:03"]))
-        self.rebuild(fight, new, moved)
-        self.assertEqual((self.times(fight), self.times(new), self.times(moved)), ([], [], ["20:10:03"]))
+        self.rebuild(fight, moved)
+        self.assertEqual((self.times(fight), self.times(moved)), ([], ["20:10:03"]))
 
     def test_kills_at_the_edge_survive_a_shift_of_the_clock_offsets(self):
         fight = self.one_fight("20:10")

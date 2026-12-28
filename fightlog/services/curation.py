@@ -46,6 +46,23 @@ MERGED_FIELDS = [
 ]
 
 
+def _lock(model, *pks: int) -> set[int]:
+    """Keep others from changing these rows until this transaction ends. Returns the IDs of those that still exist.
+
+    A new row that points to a fight or a log locks it too in MariaDB, but only so that nobody deletes it. Two edits
+    can both hold such a lock on a fight. When they then change the fight, each waits for the other, and one fails.
+    So an edit locks what it changes before it writes anything, in the order that process_log does: first logs, then
+    engagements, then fights.
+    """
+    return set(model.objects.select_for_update().filter(pk__in=pks).order_by("pk").values_list("pk", flat=True))
+
+
+def _lock_or_fail(model, *pks: int) -> None:
+    """Like _lock, for an edit that makes no sense any more when one of them is gone. The view answers 404 then."""
+    if len(_lock(model, *pks)) < len(set(pks)):
+        raise model.DoesNotExist(f"{model.__name__} deleted or merged in the meantime")
+
+
 def _side_for_order(fight: Fight, order: int, name: str | None = None) -> Side:
     side = fight.sides.filter(order=order).first()
     if side is None:
@@ -56,15 +73,19 @@ def _side_for_order(fight: Fight, order: int, name: str | None = None) -> Side:
 
 def merge_fights(fights: list[Fight], user=None) -> Fight:
     """Merge into one fight: the curated one, else the one with most logs, else the oldest."""
-    fights = list({f.pk: f for f in fights}.values())
-    counts = dict(
-        Fight.objects.filter(pk__in=[f.pk for f in fights])
-        .annotate(n=Count("engagements__log", distinct=True))
-        .values_list("pk", "n")
-    )
-    survivor = sorted(fights, key=lambda f: (not f.is_curated, -counts.get(f.pk, 0), f.pk))[0]
+    ids = {f.pk for f in fights}
     absorbed = []
     with transaction.atomic():
+        _lock(Engagement, *Engagement.objects.filter(fight__in=ids).values_list("pk", flat=True))
+        fights = list(Fight.objects.select_for_update().filter(pk__in=ids).order_by("pk"))
+        if not fights:
+            raise Fight.DoesNotExist("All of them were deleted or merged in the meantime")
+        counts = dict(
+            Fight.objects.filter(pk__in=ids).annotate(n=Count("engagements__log", distinct=True)).values_list("pk", "n")
+        )
+        survivor = sorted(fights, key=lambda f: (not f.is_curated, -counts.get(f.pk, 0), f.pk))[0]
+        if len(fights) == 1 < len(ids):
+            return survivor  # somebody else has just merged them
         for other in fights:
             if other.pk == survivor.pk:
                 continue
@@ -102,9 +123,8 @@ def merge_fights(fights: list[Fight], user=None) -> Fight:
             taken = set(survivor.attribution_overrides.values_list("log_id", "polarity", "raw_label"))
             for override in AttributionOverride.objects.filter(fight=other):
                 if (override.log_id, override.polarity, override.raw_label) not in taken:
-                    override.pk = None
                     override.fight = survivor
-                    override.save()
+                    override.save(update_fields=["fight"])
             existing = set(survivor.fight_killmails.values_list("killmail_id", flat=True))
             for link in FightKillmail.objects.filter(fight=other):
                 if link.killmail_id not in existing:
@@ -124,10 +144,18 @@ def _epoch(dt: datetime) -> int:
     return int(dt.timestamp())
 
 
-def split_fight(fight: Fight, at: datetime, user) -> Fight:
-    """Engagements after ``at`` move to a new fight; engagements spanning it are cut in two."""
+def split_fight(fight: Fight, at: datetime, user) -> Fight | None:
+    """Engagements after ``at`` move to a new fight; engagements spanning it are cut in two.
+
+    None when there is nothing after ``at``, for example because somebody else has just split the fight there.
+    """
     cut = _epoch(at)
     with transaction.atomic():
+        _lock(CombatLog, *fight.engagements.values_list("log", flat=True))
+        _lock(Engagement, *fight.engagements.values_list("pk", flat=True))
+        _lock_or_fail(Fight, fight.pk)
+        if not fight.engagements.filter(end_at__gt=at).exists():
+            return None
         new = Fight.objects.create(title=f"Fight {at:%Y-%m-%d %H:%M}", start_at=at, end_at=at, is_curated=True)
         for engagement in list(fight.engagements.all()):
             if engagement.start_at >= at:
@@ -177,6 +205,8 @@ def split_fight(fight: Fight, at: datetime, user) -> Fight:
 def move_engagement(engagement: Engagement, target: Fight, user) -> None:
     source = engagement.fight
     with transaction.atomic():
+        _lock_or_fail(Engagement, engagement.pk)
+        _lock_or_fail(Fight, *(f.pk for f in (source, target) if f))
         engagement.fight = target
         engagement.save(update_fields=["fight"])
         from .clustering import refresh_window
@@ -267,11 +297,6 @@ def side_groups(fight: Fight) -> dict[str, SideGroup]:
     return groups
 
 
-def _lock_moves(fight: Fight) -> None:
-    """One change of sides at a time: a move of a group replaces those of its pilots, which must not come in between."""
-    Fight.objects.select_for_update().filter(pk=fight.pk).values_list("pk").first()
-
-
 def _forget_moves(fight: Fight, keys: list[str], groups: dict[str, SideGroup]) -> int:
     """Delete the stored moves of these pilots and groups. A group takes those of its own pilots along."""
     forget = set(keys)
@@ -289,7 +314,7 @@ def set_side(fight: Fight, keys: list[str], side: Side | None, user) -> None:
     """Move pilots, or whole groups by their key, to a side (None = Unknown). The latest choice for a pilot counts:
     moving a group replaces earlier moves of its pilots, and one of them can still be moved elsewhere afterwards."""
     with transaction.atomic():
-        _lock_moves(fight)
+        _lock_or_fail(Fight, fight.pk)  # also so that no move of a pilot comes in between while his group is moved
         groups = side_groups(fight)
         chosen = [key for key in keys if key in groups]
         _forget_moves(fight, chosen, groups)
@@ -310,7 +335,7 @@ def set_side(fight: Fight, keys: list[str], side: Side | None, user) -> None:
 def reset_side(fight: Fight, keys: list[str], user) -> bool:
     """Undo moves, so that these pilots and groups are guessed again. False when none of them was moved."""
     with transaction.atomic():
-        _lock_moves(fight)
+        _lock_or_fail(Fight, fight.pk)
         groups = side_groups(fight)
         # A pilot's own move to where his group was moved too, as the upgrade leaves it, goes back with the group's.
         moves = dict(SideOverride.objects.filter(fight=fight).values_list("participant_key", "side"))
@@ -337,6 +362,9 @@ def attribute(fight: Fight, actor_key: str, pilot_key: str, user) -> bool:
         return False
     log_id, polarity, label = parsed
     with transaction.atomic():
+        if not _lock(CombatLog, log_id):
+            return False
+        _lock_or_fail(Fight, fight.pk)
         AttributionOverride.objects.update_or_create(
             fight=fight,
             log_id=log_id,
@@ -355,6 +383,8 @@ def set_excluded(fight: Fight, log: CombatLog, excluded: bool, reason: str, user
     reason = reason[:255] if excluded else ""
     action = FightChange.Action.EXCLUDE if excluded else FightChange.Action.INCLUDE
     with transaction.atomic():
+        _lock_or_fail(CombatLog, log.pk)
+        _lock_or_fail(Fight, fight.pk)
         if excluded:
             LogExclusion.objects.update_or_create(
                 fight=fight, log=log, defaults={"reason": reason, "user": user, "at": timezone.now()}
@@ -380,8 +410,12 @@ def can_delete_log(user, log: CombatLog) -> bool:
 
 
 def delete_log(log: CombatLog, user) -> list[int]:
-    fight_ids = list(Fight.objects.filter(engagements__log=log).distinct().values_list("pk", flat=True))
     with transaction.atomic():
+        if not _lock(CombatLog, log.pk):
+            return []  # somebody else has just deleted it
+        engagements = log.engagements.select_for_update().exclude(fight__isnull=True)
+        fight_ids = sorted(set(engagements.values_list("fight_id", flat=True)))
+        _lock(Fight, *fight_ids)
         for fight in Fight.objects.filter(pk__in=fight_ids):
             record_change(
                 fight, user, FightChange.Action.DELETE_LOG, curates=False, log=log.pk, listener=log.listener_name
