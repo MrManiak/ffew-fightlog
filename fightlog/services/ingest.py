@@ -8,7 +8,7 @@ from datetime import datetime, timedelta
 from datetime import timezone as dt_timezone
 from itertools import pairwise
 
-from django.db import transaction
+from django.db import IntegrityError, transaction
 from django.utils import timezone
 
 from allianceauth.services.hooks import get_extension_logger
@@ -83,6 +83,14 @@ def _listener_id(user, listener_name: str, filename_id: int | None) -> int | Non
 
 
 def accept_upload(user, filename: str, data: bytes) -> UploadResult:
+    try:
+        return _accept(user, filename, data)
+    except IntegrityError:
+        # The same log came in twice at once, and the other copy was stored first. Now it is found.
+        return _accept(user, filename, data)
+
+
+def _accept(user, filename: str, data: bytes) -> UploadResult:
     if len(data) > app_settings.FIGHTLOG_MAX_UPLOAD_MB * 1024 * 1024:
         return UploadResult("rejected", f"File is larger than {app_settings.FIGHTLOG_MAX_UPLOAD_MB} MB.")
     listener_name, session = read_header(decode(data[:4096]))
@@ -129,13 +137,14 @@ def accept_upload(user, filename: str, data: bytes) -> UploadResult:
             message = "A longer copy of this session is already stored."
             return _requeued(same, message) or UploadResult("unchanged", message, same)
         return UploadResult("rejected", "A different log for the same session is already stored.")
+    raw_gz = gzip.compress(data)
     with transaction.atomic():
         log = CombatLog.objects.create(
             listener_character_id=character_id,
             listener_name=listener_name[:100],
             session_started_at=session_dt,
             sha256=sha,
-            raw_gz=gzip.compress(data),
+            raw_gz=raw_gz,
             raw_size=len(data),
         )
         CombatLogUpload.objects.create(log=log, user=user, original_filename=filename[:255])

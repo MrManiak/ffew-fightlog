@@ -193,12 +193,29 @@ def analysis(
     return result
 
 
-def events(fight: Fight, active_logs: set[int], start: int, end: int, key: str | None, kinds, limit: int, offset: int):
+def events(
+    fight: Fight,
+    active_logs: set[int],
+    start: int,
+    end: int,
+    key: str | None,
+    kinds,
+    limit: int,
+    offset: int,
+    perspective: str | None = None,
+    window: tuple[int, int] | None = None,
+) -> dict:
+    """The events of one pilot (``key``), else what the chart shows from a ``perspective``, else everything."""
     store = load_fight_store(fight)
     if store is None:
         return {"total": 0, "events": []}
+    persp = None
+    if perspective and not key:
+        side = default_side(fight)
+        persp = Perspective.parse(perspective, str(side.pk) if side else "0")
     names = {log.pk: log.listener_name for log in fight_logs(fight)}
-    return drilldown(store, participants_map(fight), active_logs, start, end, key, kinds, limit, offset, names)
+    participants = participants_map(fight)
+    return drilldown(store, participants, active_logs, start, end, key, kinds, limit, offset, names, persp, window)
 
 
 def pilot(

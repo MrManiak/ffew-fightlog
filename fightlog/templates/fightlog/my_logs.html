@@ -25,7 +25,7 @@
             <td class="text-end">
                 <form method="post" action="{% url 'fightlog:delete_log' log.pk %}">
                     {# Confirm on the click, not on submit: Alliance Auth locks a form at its first submit event, cancelled or not. #}
-                    {% csrf_token %}<button class="btn btn-sm btn-outline-danger" type="submit" onclick="return confirm('{% translate "Delete this log for everyone?" %}');">{% translate "Delete" %}</button>
+                    {% csrf_token %}<input type="hidden" name="next" value="{{ next_url }}"><button class="btn btn-sm btn-outline-danger" type="submit" onclick="return confirm('{% translate "Delete this log for everyone?" %}');">{% translate "Delete" %}</button>
                 </form>
             </td>
         </tr>
@@ -33,6 +33,11 @@
     </tbody>
 </table>
 </div>
+<nav class="d-flex gap-2 align-items-center">
+    {% if page.has_previous %}<a class="btn btn-sm btn-outline-secondary" href="?page={{ page.previous_page_number }}">&larr; {% translate "Newer" %}</a>{% endif %}
+    <span class="small text-body-secondary">{% blocktranslate with n=page.number total=page.paginator.num_pages %}Page {{ n }} of {{ total }}{% endblocktranslate %}, {% blocktranslate count n=page.paginator.count %}{{ n }} log{% plural %}{{ n }} logs{% endblocktranslate %}</span>
+    {% if page.has_next %}<a class="btn btn-sm btn-outline-secondary" href="?page={{ page.next_page_number }}">{% translate "Older" %} &rarr;</a>{% endif %}
+</nav>
 {% else %}
 <div class="alert alert-info">{% translate "You haven't uploaded any logs yet." %} <a href="{% url 'fightlog:upload' %}">{% translate "Upload some" %}</a>.</div>
 {% endif %}

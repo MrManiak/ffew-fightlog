@@ -47,6 +47,13 @@ class TwoFights:
         actor = f"s:{log.pk}:hostile_act:Loki"
         return curation.attribute(Fight.objects.get(pk=self.early.pk), actor, "p:Pilot 006", self.user)
 
+    def undo_attribute(self, log: CombatLog) -> bool:
+        actor = f"s:{log.pk}:hostile_act:Loki"
+        return curation.reset_attribution(Fight.objects.get(pk=self.early.pk), actor, self.user)
+
+    def undo_system(self) -> bool:
+        return curation.reset_system(Fight.objects.get(pk=self.early.pk), self.user)
+
     def move(self, log: CombatLog) -> None:
         engagement = Engagement.objects.get(log=log, fight=self.early)
         curation.move_engagement(engagement, Fight.objects.get(pk=self.late.pk), self.user)
@@ -93,10 +100,13 @@ class LockOrderTest(TwoFights, TestCase):
         return steps[: steps.index("write")]
 
     def test_every_edit_locks_first_and_in_the_same_order(self):
+        Fight.objects.update(system_source=Fight.SystemSource.MANUAL)
         for name, edit, locked in (
             ("exclude", lambda: self.exclude(self.both), ["CombatLog", "Fight"]),
             ("include", lambda: self.exclude(self.both, excluded=False), ["CombatLog", "Fight"]),
             ("attribute", lambda: self.attribute(self.both), ["CombatLog", "Fight"]),
+            ("attribute undone", lambda: self.undo_attribute(self.both), ["Fight"]),
+            ("system undone", self.undo_system, ["Fight"]),
             ("side", self.set_side, ["Fight"]),
             ("side undone", lambda: self.set_side(undo=True), ["Fight"]),
             ("move", lambda: self.move(self.single), ["Engagement", "Fight"]),

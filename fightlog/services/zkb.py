@@ -35,9 +35,11 @@ from fightlog.models import (
 )
 
 from . import resolve
-from .fights import bump_versions, queue_rebuilds
+from .fights import bump_versions, long_break, queue_rebuilds
 
 logger = get_extension_logger(__name__)
+
+Span = tuple[datetime, datetime]  # from, until
 
 ZKB_API = "https://zkillboard.com/api/"
 # The only fight columns a check writes. It works on a copy loaded before several slow requests, so
@@ -195,14 +197,32 @@ def _related_reach(first: datetime, last: datetime, others: list[datetime]) -> t
     return reach
 
 
-def select_kills(kms: list[dict], participant_ids: set[int], start: datetime, end: datetime):
-    """(core, related, system_id) per technical plan §6 steps 3–5."""
+def _core_windows(start: datetime, end: datetime, spans) -> list[Span]:
+    """When a kill is one of the fight's own: from shortly before it to shortly after, without its long breaks.
+
+    A merge can join fights that are hours apart. What their pilots did in between belongs to other fights.
+    """
+    windows, until = [], None
+    for first, last in sorted(spans):
+        # The fight's start and end have the clock offsets in them, so they can lie within a short stretch or past it.
+        if until and first - until > long_break() and start < first and until < end:
+            windows.append((start - CORE_BEFORE, until + CORE_AFTER))
+            start = first
+        until = max(until or last, last)
+    return [*windows, (start - CORE_BEFORE, end + CORE_AFTER)]
+
+
+def _is_in(when: datetime, windows: list[Span]) -> bool:
+    return any(first <= when <= last for first, last in windows)
+
+
+def select_kills(kms: list[dict], participant_ids: set[int], windows: list[Span]):
+    """(core, related, system_id) per technical plan §6 steps 3–5, for a fight's core windows."""
     by_id = {km["killmail_id"]: km for km in kms if km.get("killmail_id") and _km_time(km)}
-    core_window = (start - CORE_BEFORE, end + CORE_AFTER)
     core = {
         kid: km
         for kid, km in by_id.items()
-        if core_window[0] <= _km_time(km) <= core_window[1] and len(_characters(km) & participant_ids) >= 2
+        if _is_in(_km_time(km), windows) and len(_characters(km) & participant_ids) >= 2
     }
     systems = Counter(km.get("solar_system_id") for km in core.values() if km.get("solar_system_id"))
     system_id = systems.most_common(1)[0][0] if systems else None
@@ -214,8 +234,9 @@ def select_kills(kms: list[dict], participant_ids: set[int], start: datetime, en
         for kid, km in by_id.items()
         if kid not in core and kid not in related and len(_characters(km) & participant_ids) >= 2
     }
-    reach = _related_reach(*core_window, [_km_time(km) for km in others.values()])
-    related.update({kid: km for kid, km in others.items() if reach[0] <= _km_time(km) <= reach[1]})
+    times = [_km_time(km) for km in others.values()]
+    reach = [_related_reach(*window, times) for window in windows]
+    related.update({kid: km for kid, km in others.items() if _is_in(_km_time(km), reach)})
     return core, related, system_id
 
 
@@ -247,14 +268,11 @@ def _seed_entities(fight: Fight) -> list[tuple[str, int]]:
     return unique[: app_settings.FIGHTLOG_ZKB_MAX_ENTITY_QUERIES]
 
 
-def _in_fight(km: dict, fight: Fight, system_id: int, participant_ids: set[int]) -> bool:
-    """A system kill inside the fight's core window that involves at least one participant."""
+def _in_fight(km: dict, windows: list[Span], system_id: int, participant_ids: set[int]) -> bool:
+    """A system kill inside the fight's core windows that involves at least one participant."""
     when = _km_time(km)
     return bool(
-        when
-        and fight.start_at - CORE_BEFORE <= when <= fight.end_at + CORE_AFTER
-        and km.get("solar_system_id") == system_id
-        and _characters(km) & participant_ids
+        when and _is_in(when, windows) and km.get("solar_system_id") == system_id and _characters(km) & participant_ids
     )
 
 
@@ -442,6 +460,13 @@ def fights_with_kills_of(fight: Fight) -> list[int]:
     return out
 
 
+def system_of_kills(fight: Fight) -> int | None:
+    """The system the last check found, also when it was not saved because somebody had set another one."""
+    core = fight.fight_killmails.filter(role=FightKillmail.Role.CORE, killmail__solar_system_id__isnull=False)
+    systems = Counter(core.order_by("killmail").values_list("killmail__solar_system_id", flat=True))
+    return systems.most_common(1)[0][0] if systems else None
+
+
 def drop_stray_kills(fight: Fight) -> None:
     """Unlink the kills that are no longer this fight's, after a split or when it lost logs.
 
@@ -460,11 +485,12 @@ def drop_stray_kills(fight: Fight) -> None:
             ours.append((pk, when, role))
     # The check went by the fight's start and end, which are off from the logs by their clock offsets.
     slack = timedelta(seconds=app_settings.FIGHTLOG_CLOCK_OFFSET_SEARCH_SECONDS)
-    first = min(start for start, _ in spans) - CORE_BEFORE - slack
-    last = max(end for _, end in spans) + CORE_AFTER + slack
-    reach = _related_reach(first, last, [when for _, when, role in ours if role == FightKillmail.Role.RELATED])
-    stray += [pk for pk, when, _ in ours if not reach[0] <= when <= reach[1]]
-    outside = [pk for pk, when, _ in ours if not first <= when <= last]
+    start, end = min(start for start, _ in spans), max(end for _, end in spans)
+    windows = [(first - slack, last + slack) for first, last in _core_windows(start, end, spans)]
+    related = [when for _, when, role in ours if role == FightKillmail.Role.RELATED]
+    reach = [_related_reach(*window, related) for window in windows]
+    stray += [pk for pk, when, _ in ours if not _is_in(when, reach)]
+    outside = [pk for pk, when, _ in ours if not _is_in(when, windows)]
     with transaction.atomic():
         fight.fight_killmails.filter(pk__in=stray).delete()
         fight.fight_killmails.filter(pk__in=outside).update(role=FightKillmail.Role.RELATED)
@@ -486,14 +512,15 @@ def link_fight(fight: Fight, now: datetime | None = None) -> int:
     is_theirs = kills_of_others(fight)
     as_core, as_related = FightKillmail.Role.CORE, FightKillmail.Role.RELATED
     candidates = [km for kid, km in kms.items() if _km_time(km) and not is_theirs(kid, _km_time(km), as_core)]
-    core, related, system_id = select_kills(candidates, participant_ids, fight.start_at, fight.end_at)
+    windows = _core_windows(fight.start_at, fight.end_at, _log_spans([fight.pk]).get(fight.pk, []))
+    core, related, system_id = select_kills(candidates, participant_ids, windows)
     related = {kid: km for kid, km in related.items() if not is_theirs(kid, _km_time(km), as_related)}
     if system_id:
         # The pilots on these kills took part too. A recheck would know them, but an old fight gets none.
         known_ids = participant_ids.union(*(_characters(km) for km in core.values()))
         for km in fetch_system_kills(system_id, fight.start_at, now):
             kid = km.get("killmail_id")
-            if not kid or kid in core or kid in related or not _in_fight(km, fight, system_id, known_ids):
+            if not kid or kid in core or kid in related or not _in_fight(km, windows, system_id, known_ids):
                 continue
             if not is_theirs(kid, _km_time(km), as_core):
                 core[kid] = km
@@ -514,9 +541,9 @@ def link_fight(fight: Fight, now: datetime | None = None) -> int:
                     changed += 1
                     let_go += [kid] if role == "related" else []
                 changed += int(created and kid not in existing)
-        windows = [_km_time(km) for km in list(core.values()) + list(related.values())]
-        fight.zkb_window_start = min(windows) if windows else None
-        fight.zkb_window_end = max(windows) if windows else None
+        times = [_km_time(km) for km in list(core.values()) + list(related.values())]
+        fight.zkb_window_start = min(times) if times else None
+        fight.zkb_window_end = max(times) if times else None
         fight.zkb_checked_at = now
         # Blank by now if another fight gave a kill back meanwhile: this check still went by the old state.
         fight.zkb_coverage = covered if current and current["zkb_coverage"] == CHECKING else ""

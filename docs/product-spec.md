@@ -127,7 +127,7 @@ This section was checked against about 16,000 local logs (2022–2026), five log
   - contain at least one combat line
   - are in English
 
-  Empty character-select files are skipped. The server decides what counts as PvP.
+  Empty character-select files are skipped. The page says how many files it skipped, and why. The server decides what counts as PvP.
 - **Per-file results:** *joined fight X*, *created new fight*, *no PvP found*, *rejected: listener not your character*, or *duplicate (credited to you too)*. A duplicate of a log whose processing failed or never finished is queued again, and says so.
 - **Duplicates:**
   - An identical file is stored once, and the second uploader is credited too.
@@ -152,7 +152,7 @@ This section was checked against about 16,000 local logs (2022–2026), five log
 - **Automatic merging never touches a curated fight**, meaning one that anyone has edited.
 - **Parsing a log again**, or replacing it with a longer copy, keeps its fights. Their links, titles, notes and choices stay, and so do splits and moves made by hand.
 - **Auto title:** `YYYY-MM-DD HH:MM — <friendly label> vs <largest hostile alliance or corp> [— System]`. The friendly label comes from a setting, and defaults to the friendly side's largest alliance ticker.
-- **Curation.** Curators and contributors can rename a fight, merge fights, split a fight at a timestamp, and move an engagement to another fight.
+- **Curation.** Curators and contributors can rename a fight, merge fights, split a fight at a timestamp, and move an engagement to another fight. For a merge or a move, the page offers the fights nearby and takes the number of any other fight up to a day away.
 - **Merging** keeps one fight: the curated one, otherwise the one with more logs.
   - A manual title wins.
   - Notes are combined and tags are merged.
@@ -186,7 +186,7 @@ This section was checked against about 16,000 local logs (2022–2026), five log
 **Ship-type-only actors** ("repped by Loki"):
 - **Crediting is per action.** When another log names who did it, the action goes to that pilot. The rest of the label is credited to a pilot only when exactly one candidate remains: on the same side, flying that ship at the time, and not ruled out by their own log. A pilot whose log shows no matching rep didn't send it. When their log covers only some of the actions, they could have sent the others, so nobody is credited.
 - **Otherwise** it is shown as *Unknown Loki (friendly)*.
-- **Manual attribution.** Curators can attribute an unknown actor to a pilot. This never takes actions from pilots whom a log names.
+- **Manual attribution.** Curators can attribute an unknown actor to a pilot, and undo that. This never takes actions from pilots whom a log names.
 
 **Manual changes:** curators can move participants or whole groups between sides and rename sides. These changes survive re-parses and new uploads.
 - A single pilot moves alone. A moved alliance or corporation includes its pilots from later uploads.
@@ -202,7 +202,7 @@ This section was checked against about 16,000 local logs (2022–2026), five log
   - number of logs and coverage (for example "12 of 41 friendly pilots uploaded")
 - **Timeline chart:** time-bucketed series (5s / 10s / 30s / 1m selectable) for damage, reps, neuts/nos, jams and tackle, each split into in and out, plus friendly fire and damage to missiles as their own series.
   - "In" and "out" are relative to the selected perspective: a whole side (default: friendly), one pilot, or one log.
-  - Killmail markers appear on the time axis, with related kills marked as such. Clicking a bucket shows the underlying events.
+  - Killmail markers appear on the time axis, with related kills marked as such. Clicking a bucket shows the underlying events of the selected perspective.
 - **Per-side tables:** one row per pilot, sortable, with a totals row. Columns:
   - Ship(s)
   - Damage dealt and taken, and friendly fire dealt and taken
@@ -252,7 +252,7 @@ This section was checked against about 16,000 local logs (2022–2026), five log
 - **Related kills.** Kills in other systems, or outside the log window, are shown as related. Pilots who are only on related kills are not listed or counted as pilots of the fight.
 - **One fight per kill.** After a split, each kill belongs to one half only, by its time. When two fights from the same logs both have a kill, it belongs to the one whose logs name more than one of its pilots, or else to the one it is closer to in time. A kill during both can count in both.
 - **Where the system comes from**, in order of trust:
-  1. A curator.
+  1. A curator, until the *System* field is emptied.
   2. zKillboard.
   3. A log, but only if no wormhole jump could have happened since the log's last system line.
   4. "J-space, system unknown".
@@ -270,9 +270,9 @@ This section was checked against about 16,000 local logs (2022–2026), five log
   - rename, merge or split fights
   - move engagements between fights
   - fix sides
-  - attribute an unknown ship-type-only actor to a pilot
+  - attribute an unknown ship-type-only actor to a pilot, and undo that
   - exclude or re-include logs
-  - set the system
+  - set the system, or make it automatic again
   - edit notes and tags
 - **Curators can also** delete any log and manage the list of allies.
 - **Curators can delete a fight**, with an optional reason, from its page or several at once from the fight list.

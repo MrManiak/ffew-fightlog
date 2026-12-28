@@ -33,7 +33,7 @@ LOOKUP_GIVE_UP = 6 * 3600
 
 
 def _notify_uploaders(log: CombatLog, title: str, message: str, level: str = "danger") -> None:
-    for upload in log.uploads.select_related("user"):
+    for upload in log.uploads.exclude(user=None).select_related("user"):
         notify(upload.user, title, message, level)
 
 

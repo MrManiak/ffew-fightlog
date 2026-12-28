@@ -35,6 +35,7 @@
 </div>
 
 <div class="small mb-2" id="upload-summary"></div>
+<div class="small mb-2" id="upload-hint" hidden></div>
 <table class="table table-sm align-middle" id="upload-table" hidden>
     <thead><tr><th>{% translate "File" %}</th><th>{% translate "Listener" %}</th><th>{% translate "Status" %}</th><th>{% translate "Fights" %}</th></tr></thead>
     <tbody></tbody>
@@ -42,7 +43,9 @@
 
 <div id="upload-config"
      data-upload-url="{% url 'fightlog:api_upload' %}"
-     data-status-url="{% url 'fightlog:api_log' 0 %}"
+     data-status-url="{% url 'fightlog:api_logs' %}"
+     data-status-max="{{ max_status_logs }}"
+     data-my-logs-url="{% url 'fightlog:my_logs' %}"
      data-default-days="{{ default_days }}"
      data-max-mb="{{ max_mb }}"
      data-csrf="{{ csrf_token }}"></div>
