@@ -10,6 +10,7 @@ or `tox -e browser`, as CI does.
 The pages load Bootstrap, Chart.js and DataTables from their CDNs, as Alliance Auth's bundles do.
 """
 
+import html
 import math
 import os
 import re
@@ -32,11 +33,12 @@ from django.urls import reverse
 
 from allianceauth.theme.bootstrap.auth_hooks import BootstrapDarkThemeHook
 
-from fightlog.models import CombatLog, DiscordWebhook, Fight
+from fightlog.models import CombatLog, DiscordWebhook, Fight, FightKillmail, Killmail
 from fightlog.services import curation, ingest, zkb
 from fightlog.services.analysis import clear_lru
 from fightlog.services.rebuild import rebuild_fight
 
+from .test_parser import DMG_IN, DMG_OUT, HEADER
 from .test_reference_fight import main_fight
 from .utils import (
     ALL_PERMS,
@@ -147,6 +149,48 @@ LOGS_JS = """() => {
     };
 }"""
 
+# The last row of each side's table, beside the sums of what the analysis says about the side's pilots.
+SIDE_TOTALS_JS = """() => {
+    const text = (cells) => Array.from(cells).map((cell) => cell.textContent.trim());
+    return Array.from(document.querySelectorAll('table.fl-pilots')).map((table) => {
+        const rows = window.fightlog.lastResult().pilots.filter((p) => String(p.side ?? 'unknown') === table.dataset.side);
+        const sum = (...values) => rows.reduce((n, p) => values.reduce((m, value) => m + value(p), n), 0);
+        const all = (...names) => sum(...names.map((name) => (p) => p[name])).toLocaleString();
+        const reps = (name) => sum(...['shield', 'armor', 'hull'].map((type) => (p) => p[name][type])).toLocaleString();
+        const [hits, misses] = [sum((p) => p.hits), sum((p) => p.misses)];
+        const foot = text(table.querySelectorAll('tfoot td'));
+        return {
+            shown: Object.fromEntries(text(table.querySelectorAll('thead th')).map((head, i) => [head, foot[i]])),
+            expected: {
+                'Pilot': 'Total', 'Ships': '', 'Corp': '', 'Log': '',
+                'Dmg out': all('damage_out'), 'Dmg in': all('damage_in'), 'FF out': all('ff_out'), 'FF in': all('ff_in'),
+                'Dmg to missiles': all('missile_out'), 'Hit %': hits + misses ? `${Number((100 * hits / (hits + misses)).toFixed(1))}%` : 'n/a',
+                'Reps out': reps('rep_out'), 'Reps in': reps('rep_in'), 'Cap out': all('cap_out'), 'Cap in': all('cap_in'),
+                'Neut out': all('neut_out', 'nos_out'), 'Neut in': all('neut_in', 'nos_in'),
+                'Jams out/in': `${sum((p) => p.jam_out)}/${sum((p) => p.jam_in)}`,
+                'Tackle out/in': `${sum((p) => p.tackle_out)}/${sum((p) => p.tackle_in)}`,
+            },
+        };
+    });
+}"""
+
+# The pilot with the most kinds of hits, and how the table shows them.
+HIT_QUALITY_JS = """() => {
+    const words = ['', 'Grazes', 'Glances Off', 'Hits', 'Penetrates', 'Smashes', 'Wrecks'];
+    const kinds = (p) => p.quality.filter((n) => n).length;
+    const pilots = window.fightlog.lastResult().pilots;
+    const p = pilots.reduce((a, b) => (kinds(b) > kinds(a) || (kinds(b) === kinds(a) && b.misses > a.misses) ? b : a));
+    const row = document.querySelector(`a.fl-pilot[data-key="${p.key}"]`).closest('tr');
+    const heads = Array.from(row.closest('table').querySelectorAll('thead th')).map((th) => th.textContent.trim());
+    const cell = (name) => row.children[heads.indexOf(name)];
+    return {
+        key: p.key, hits: p.hits, misses: p.misses, counted: p.quality.reduce((a, b) => a + b, 0),
+        quality: p.quality.map((n, i) => [words[i], n]).filter(([, n]) => n).reverse()
+            .map(([word, n]) => `${word} ${n.toLocaleString()}`),
+        text: cell('Hit %').textContent, title: cell('Hit %').title,
+    };
+}"""
+
 NOTHING_SAVED = {"list": None, "off": [], "on": []}
 
 # The chart and everything beside it that has to follow the same choice.
@@ -195,8 +239,8 @@ SERIES_OFF_JS = """(label) => {
 }"""
 
 # All that the chart can have, in the order of its legend.
-LINES = ["damage_out", "damage_in", "rep_out", "rep_in", "neut_out", "neut_in", "jam_out", "jam_in"]
-LINES += ["tackle_out", "tackle_in", "friendly_fire", "missile_out"]
+LINES = ["damage_out", "damage_in", "rep_out", "rep_in", "neut_out", "neut_in", "cap_out", "cap_in"]
+LINES += ["jam_out", "jam_in", "tackle_out", "tackle_in", "friendly_fire", "missile_out"]
 
 # Notes down the colours of all that is written and filled on the chart.
 NOTE_INK_JS = """() => {
@@ -219,6 +263,7 @@ COLORS_JS = """() => {
         text: Array.from(window.inks.fillText),
         marks: Array.from(window.inks.fill),
         lines: Object.fromEntries(c.data.datasets.map((d) => [d.key, d.borderColor])),
+        dashed: c.data.datasets.filter((d) => d.borderDash.length).map((d) => d.key),
         grid: c.scales.amount.options.grid.color,
         swatches: Object.fromEntries(Array.from(document.querySelectorAll('#totals [data-total]')).map((tile) =>
             [tile.dataset.total, Array.from(tile.querySelectorAll('.rounded')).map((s) => getComputedStyle(s).backgroundColor)])),
@@ -306,7 +351,7 @@ class BrowserTestCase(TestCase, StaticLiveServerTestCase):
 
     def new_browser(self, client):
         """A page in a browser of its own, with nothing stored yet, logged in as the test client's user."""
-        context = self.browser.new_context(viewport={"width": 1400, "height": 1000})
+        context = self.browser.new_context(viewport={"width": 1400, "height": 1000}, locale="en-US")
         self.addCleanup(context.close)
         context.add_cookies(
             [
@@ -495,6 +540,76 @@ class FightPageTest(BrowserTestCase):
         shown = page.evaluate(FRIENDLY_FIRE_JS)
         self.assertEqual(shown["in"], worst["text"])
         self.assertEqual(shown["tile"], [f"Friendly fire out: {shown['out']}", f"Friendly fire in: {shown['in']}"])
+
+    @staticmethod
+    def give_cap(route):
+        """The reference fight has no cap transfers, and no side of which every pilot uploaded: make some up."""
+        response = route.fetch()
+        result = response.json()
+        ours = next(side["id"] for side in result["sides"] if side["friendly"])
+        for number, pilot in enumerate(result["pilots"]):
+            pilot.update(cap_out=1000 + number, cap_in=7 * number)
+            if pilot["side"] == ours:
+                pilot["states"]["default"] = "complete"
+        route.fulfill(response=response, json=result)
+
+    def test_each_table_ends_with_the_totals_of_the_side(self):
+        page = self.page
+        page.route("**/analysis/?*", self.give_cap)
+        self.open_fight()
+        whole = page.evaluate(SIDE_TOTALS_JS)
+        self.assertGreaterEqual(len(whole), 2)
+        for side in whole:
+            self.assertEqual(side["shown"], side["expected"])
+        for column in ("Dmg out", "Reps in", "Cap out", "Cap in", "Neut in"):
+            self.assertNotEqual({side["shown"][column] for side in whole}, {"0"}, column)
+        cap = "(row) => Array.from(row.children).slice(-7, -5).map((cell) => cell.textContent)"
+        cells = page.locator("table.fl-pilots tbody tr").evaluate_all(f"(rows) => rows.map({cap})")
+        pilots = page.evaluate("() => window.fightlog.lastResult().pilots.map((p) => [p.cap_out, p.cap_in])")
+        self.assertEqual(sorted(cells), sorted([f"{out:,}", f"{into:,}"] for out, into in pilots))
+        # A total is grey when something in it is partial.
+        ours = main_fight().sides.get(is_friendly=True).pk
+        for table in page.locator("table.fl-pilots").all():
+            total = table.locator("tfoot tr").get_attribute("class").split()
+            self.assertEqual("fl-partial" in total, table.get_attribute("data-side") != str(ours))
+        # They stay at the end when the table is sorted the other way round, and follow the time window.
+        table = page.locator("table.fl-pilots").first
+        read_damage = "(rows) => rows.map((row) => Number(row.children[3].dataset.order))"
+        damage = table.locator("tbody tr").evaluate_all(read_damage)
+        head = table.locator("thead th", has_text="Dmg out")
+        head.click()  # takes the sorting off
+        head.click()
+        table.locator("thead th[aria-sort=ascending]").wait_for()
+        self.assertEqual(table.locator("tbody tr").evaluate_all(read_damage), sorted(damage))
+        self.assertNotEqual(damage, sorted(damage))
+        self.assertEqual(page.evaluate(SIDE_TOTALS_JS), whole)
+        self.drag_across_chart(0.3, 0.6)
+        window = page.evaluate(SIDE_TOTALS_JS)
+        self.assertNotEqual(window, whole)
+        for side in window:
+            self.assertEqual(side["shown"], side["expected"])
+
+    def test_how_well_the_shots_hit(self):
+        self.open_fight()
+        page = self.page
+        shown = page.evaluate(HIT_QUALITY_JS)
+        self.assertEqual(shown["counted"], shown["hits"])
+        self.assertGreaterEqual(len(shown["quality"]), 3)
+        quality = " · ".join(shown["quality"])
+        self.assertEqual(shown["title"], f"{shown['hits']:,} hits, {shown['misses']:,} misses. {quality}")
+        self.assertEqual(shown["text"], f"{round(100 * shown['hits'] / (shown['hits'] + shown['misses']), 1):g}%")
+
+        # The pop-up has it for each weapon, and adds up to the same.
+        page.locator(f'table.fl-pilots a.fl-pilot[data-key="{shown["key"]}"]').click()
+        page.wait_for_selector("#weapons-table tfoot")
+        self.assertEqual(page.inner_text("#hit-quality"), f"Hits by quality: {quality}")
+        column = page.locator("#weapons-table thead th").all_inner_texts().index("Hit %")
+        total = page.locator("#weapons-table tfoot td").nth(column)
+        self.assertEqual((total.inner_text(), total.get_attribute("title")), (shown["text"], shown["title"]))
+        for row in page.locator("#weapons-table tbody tr").all():
+            hits, misses = (int(row.locator("td").nth(column + i).inner_text()) for i in (-2, -1))
+            pct = f"{math.floor(1000 * hits / (hits + misses) + 0.5) / 10:g}%" if hits + misses else "n/a"
+            self.assertEqual(row.locator("td").nth(column).inner_text(), pct)
 
     def test_chart_click_shows_the_events_in_that_bucket(self):
         self.open_fight()
@@ -731,7 +846,7 @@ class ChartColorsTest(BrowserTestCase):
         """Give every line a value, and some of the deaths no side."""
         response = route.fetch()
         result = response.json()
-        for name in [*LINES, "cap_out"]:
+        for name in LINES:
             result["series"][name][0] = result["series"][name][0] or 1
         for kill in result["kills"][::3]:
             kill["side"] = None
@@ -755,11 +870,12 @@ class ChartColorsTest(BrowserTestCase):
         self.assertTrue(1.2 < contrast(colors["grid"], card) < 2, colors["grid"])
         # The totals above the chart have the colours of its lines.
         shown = {name: [rgba(color) for color in swatches] for name, swatches in colors["swatches"].items()}
+        self.assertEqual(colors["dashed"], ["cap_out", "cap_in"])  # beside the reps, which are blue too
         lines = {name: rgba(color) for name, color in colors["lines"].items()}
         self.assertEqual(shown["Damage"], [lines["damage_out"], lines["damage_in"]])
         self.assertEqual(shown["Reps"], [lines["rep_out"], lines["rep_in"]])
         self.assertEqual(shown["Friendly fire"], [lines["friendly_fire"]])
-        self.assertEqual(shown["Cap transfers (GJ)"], [lines["friendly_fire"]] * 2)  # has no line
+        self.assertEqual(shown["Cap transfers (GJ)"], [lines["cap_out"], lines["cap_in"]])
 
     def test_light_theme(self):
         colors = self.open_with("allianceauth.theme.flatly.auth_hooks.FlatlyThemeHook")
@@ -870,7 +986,7 @@ class AskFirstTest(BrowserTestCase):
     def test_exclude_after_a_no(self):
         self.open_fight()
         log_id = self.page.locator("#log-panel tbody tr").first.get_attribute("data-log-id")
-        button = self.page.locator(f"tr[data-log-id='{log_id}'] button")
+        button = self.page.locator(f"tr[data-log-id='{log_id}'] button", has_text="Exclude for everyone")
         question = ["Why exclude this log for everyone?"]
         self.assertEqual(self.answer(button.click, None), question)
         self.assertEqual(self.answer(lambda: button.press("Enter"), None), question)
@@ -878,6 +994,20 @@ class AskFirstTest(BrowserTestCase):
         self.assertEqual(self.answer(lambda: button.press("Enter"), "bad clock"), question)
         exclusion = self.fight.log_exclusions.get()
         self.assertEqual((str(exclusion.log_id), exclusion.reason), (log_id, "bad clock"))
+
+    def test_delete_a_log_after_a_no(self):
+        self.open_fight()
+        rows = self.page.locator("#log-panel tbody tr")
+        count, log_id = rows.count(), rows.first.get_attribute("data-log-id")
+        button = self.page.locator(f"tr[data-log-id='{log_id}'] button", has_text="Delete")
+        question = ["Delete this log for everyone, from every fight it is in? This cannot be undone."]
+        self.assertEqual(self.answer(button.click, None), question)
+        self.assertEqual(self.answer(lambda: button.press("Enter"), None), question)
+        self.assertTrue(CombatLog.objects.filter(pk=log_id).exists())
+        self.assertEqual(self.answer(button.click, ""), question)
+        self.assertFalse(CombatLog.objects.filter(pk=log_id).exists())
+        self.assertEqual(urlsplit(self.page.url).path, self.fight_url)  # and back on the page
+        self.assertEqual((rows.count(), button.count()), (count - 1, 0))
 
     def test_post_to_discord_again_after_a_no(self):
         button = self.page.locator("#discord-form button")
@@ -894,6 +1024,70 @@ class AskFirstTest(BrowserTestCase):
             self.assertEqual(self.answer(button.click, ""), question)
             self.assertEqual(self.fight.discord_posts.count(), 2)
             self.assertEqual(send.call_count, 2)
+
+
+class HostileNamesTest(BrowserTestCase):
+    """Whoever forges a log chooses every name in it, and curators name the sides. A name with HTML in it is text."""
+
+    # Closes the attribute or the tag it lands in, and opens a tag of its own. Short enough for a ticker.
+    TAG = '"><x-y>'
+    ME, FOE, SHIP, GUN, SIDE = f"Me {TAG}", f"Foe {TAG}", f"Rifter {TAG}", f"Gun {TAG}", f"Side {TAG}"
+    LABEL = f"{FOE}[{TAG}]({SHIP})"
+
+    @classmethod
+    def setUpTestData(cls):
+        cls.user = fleet_owner(permissions=ALL_PERMS)
+        lines = [HEADER.replace("Pilot Listener", cls.ME)]
+        for second in range(10):
+            for hit in (DMG_OUT, DMG_IN):
+                text = hit.format(n=100, label=html.escape(cls.LABEL), weapon=html.escape(cls.GUN), q="Hits")
+                lines.append(f"[ 2026.10.25 20:19:{second:02d} ] (combat) {text}\n")
+        with offline():
+            log = ingest.accept_upload(cls.user, "20261025_195145_90000001.txt", "".join(lines).encode()).log
+            ingest.process_log(log)
+            fight = Fight.objects.get()
+            rebuild_fight(fight.pk)
+        # What a log can't bring: an alliance, which only ESI and overview labels tell, a side's name and a loss.
+        fight.participants.update(alliance_ticker=cls.TAG)
+        fight.sides.update(name=cls.SIDE)
+        killmail = Killmail.objects.create(id=1, hash="1", time=fight.start_at + timedelta(seconds=5))
+        victim = fight.participants.get(name=cls.FOE)
+        FightKillmail.objects.create(fight=fight, killmail=killmail, victim_participant=victim)
+        cls.fight_url = fight.get_absolute_url()
+
+    def assert_text(self, selector: str, *texts: str):
+        self.assertEqual(self.page.locator("x-y").count(), 0, f"HTML from a name around {selector}")
+        shown = self.page.locator(selector).first.inner_text()
+        for text in texts:
+            self.assertIn(text, shown, selector)
+
+    def test_names_are_shown_as_text(self):
+        self.open_fight()
+        page = self.page
+        self.assert_text("#side-tables", self.ME, self.FOE, self.SHIP, self.TAG, self.SIDE)
+        self.assert_text("#targets", self.ME, self.FOE, self.SIDE)
+        self.assert_text("#log-panel", self.ME)
+
+        left, top = self.chart_origin()
+        [death] = page.evaluate(DEATHS_JS)["hits"]
+        page.mouse.move(left + death["x"], top + death["y"])
+        page.wait_for_selector(".fightlog-death-tip", state="visible")
+        self.assert_text(".fightlog-death-tip", self.FOE, self.SIDE)
+
+        for choice in ("optgroup[label=Pilots] option", "optgroup[label=Logs] option"):
+            page.select_option("#perspective", page.locator(f"#perspective {choice}").first.get_attribute("value"))
+            page.wait_for_function(SETTLED_JS)
+            page.wait_for_function("(tag) => document.querySelector('#totals').textContent.includes(tag)", arg=self.TAG)
+            self.assert_text("#totals", self.TAG)
+
+        page.locator("#side-tables a.fl-pilot", has_text="Foe").click()
+        page.wait_for_selector("#drill-modal.show #events-table")
+        self.assert_text("#drill-title", self.FOE)
+        self.assert_text("#drill-body", self.ME, self.SHIP, self.TAG, self.SIDE)
+        self.assert_text("#weapons-table", self.GUN)
+        self.assert_text("#events-table", self.ME, self.FOE, self.GUN)
+        raw = page.locator("#events-table td[title]").evaluate_all("(cells) => cells.map((cell) => cell.title)")
+        self.assertIn(self.LABEL, raw)
 
 
 class MergeFormTest(BrowserTestCase):

@@ -1,9 +1,9 @@
-from datetime import datetime, time
+from datetime import datetime, time, timedelta
 from datetime import timezone as dt_timezone
 
 from django.contrib.auth.decorators import login_required, permission_required
 from django.core.paginator import Paginator
-from django.db.models import Count, Exists, OuterRef, Q, Subquery
+from django.db.models import Count, Exists, Max, Min, OuterRef, Q, Subquery
 from django.http import Http404
 from django.shortcuts import redirect, render
 from django.urls import reverse
@@ -26,7 +26,7 @@ from fightlog.models import (
 from fightlog.services.analysis import default_side, fight_logs, kill_links
 from fightlog.services.curation import nearby_fights, side_groups
 from fightlog.services.deletion import retention_label
-from fightlog.services.fights import can_curate, can_edit, can_view
+from fightlog.services.fights import can_curate, can_edit, can_view, is_kept_when_empty
 
 
 def _who(name: str) -> Q:
@@ -168,7 +168,16 @@ def fight_detail(request, fight_id: int):
     if not can_view(request.user, fight):
         raise Http404("No such fight")
     logs = fight_logs(fight)
+    stretches = fight.engagements.order_by().values_list("log").annotate(Min("start_at"), Max("end_at"))
+    times = {log_id: span for log_id, *span in stretches}
+    # A log in several fights can have another offset in each. The field has the one of the fight rebuilt last.
+    offsets = (fight.summary or {}).get("offsets") or {}
     for log in logs:
+        log.clock_offset = offsets.get(str(log.pk), 0)
+        shift = timedelta(seconds=log.clock_offset)
+        # When the log saw this fight, by the clock of the chart. Nothing if somebody has just taken the log away.
+        log.span = [at - shift for at in times.get(log.pk, ())]
+        log.whole = [at - shift for at in (log.first_event_at, log.last_event_at) if at]
         uploads = log.uploads.order_by("uploaded_at", "pk").select_related("user__profile__main_character")
         log.uploader_names = ", ".join(_uploader_name(upload.user) for upload in uploads)
     sides = list(fight.sides.all())
@@ -211,6 +220,8 @@ def fight_detail(request, fight_id: int):
         "changes": fight.changes.select_related("user")[:50],
         "can_edit": editable,
         "can_curate": can_curate(request.user),
+        # Without its last log, a fight that nobody has edited is removed: there is no page to come back to.
+        "after_delete_log": request.path if len(logs) > 1 or is_kept_when_empty(fight) else reverse("fightlog:index"),
         "can_post": can_post,
         "webhooks": DiscordWebhook.objects.filter(is_enabled=True) if can_post else [],
         "discord_posts": fight.discord_posts.select_related("webhook", "user")[:10],

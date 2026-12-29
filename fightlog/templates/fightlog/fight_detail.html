@@ -120,9 +120,9 @@
     <div class="col-lg-6">
         <div class="card mb-3">
             <div class="card-header">{% translate "Logs" %} <span class="small text-body-secondary">— {% translate "toggles only change your view" %}</span></div>
-            <div class="card-body">
+            <div class="card-body table-responsive">
                 <table class="table table-sm align-middle mb-0" id="log-panel">
-                    <thead><tr><th></th><th>{% translate "Listener" %}</th><th>{% translate "Uploaded by" %}</th><th>{% translate "Events" %}</th><th>{% translate "Clock" %}</th><th></th></tr></thead>
+                    <thead><tr><th></th><th>{% translate "Listener" %}</th><th>{% translate "Uploaded by" %}</th><th title="{% translate 'First and last event in this fight, EVE time' %}">{% translate "Time" %}</th><th>{% translate "Events" %}</th><th>{% translate "Clock" %}</th><th></th></tr></thead>
                     <tbody>
                     {% for log in logs %}
                         <tr data-log-id="{{ log.pk }}" class="{% if log.exclusion %}table-secondary{% endif %}">
@@ -131,6 +131,7 @@
                                 {% if log.warnings %}<span class="badge text-bg-warning" title="{% translate 'Lines the parser did not understand' %}">{{ log.warnings|length }} {% translate "warnings" %}</span>{% endif %}
                                 {% if log.label_warning %}<div class="small text-warning-emphasis">{{ log.label_warning }} <a href="{% url 'fightlog:help' %}">{% translate "Which labels work?" %}</a></div>{% endif %}</td>
                             <td class="small">{{ log.uploader_names }}</td>
+                            <td class="small text-nowrap" title="{% blocktranslate with first=log.whole.0|date:"Y-m-d H:i:s" last=log.whole.1|date:"Y-m-d H:i:s" %}The whole log: {{ first }} to {{ last }}{% endblocktranslate %}">{{ log.span.0|date:"H:i:s" }}–{{ log.span.1|date:"H:i:s" }}</td>
                             <td class="small">{{ log.matched_lines }}/{{ log.combat_lines }}</td>
                             <td class="small {% if log.clock_offset > 2 or log.clock_offset < -2 %}text-danger fw-bold{% endif %}">{{ log.clock_offset }}s</td>
                             <td class="text-end">
@@ -140,6 +141,14 @@
                                     {% if not log.exclusion %}<input type="hidden" name="reason" value="">{% endif %}
                                     <button class="btn btn-link btn-sm p-0" type="submit">{% if log.exclusion %}{% translate "Re-include" %}{% else %}{% translate "Exclude for everyone" %}{% endif %}</button>
                                 </form>
+                                {% if can_curate %}
+                                <form method="post" action="{% url 'fightlog:delete_log' log.pk %}" class="d-inline ms-2">
+                                    {# Confirm on the click, not on submit: Alliance Auth locks a form at its first submit event, cancelled or not. #}
+                                    {% csrf_token %}<input type="hidden" name="next" value="{{ after_delete_log }}">
+                                    {% translate "Delete this log for everyone, from every fight it is in? This cannot be undone." as question %}
+                                    <button class="btn btn-link btn-sm p-0 text-danger" type="submit" onclick="return confirm('{{ question|escapejs }}');">{% translate "Delete" %}</button>
+                                </form>
+                                {% endif %}
                                 {% endif %}
                             </td>
                         </tr>

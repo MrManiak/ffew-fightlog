@@ -29,7 +29,7 @@ This section was checked against about 16,000 local logs (2022–2026), five log
 ### Files
 
 - **Filename and header.** The filename is `YYYYMMDD_HHMMSS_<characterID>.txt`. The header gives `Listener: <character name>` and `Session Started: <EVE time>`.
-- **Empty files.** Files without a character ID in the name are empty character-select sessions, with no listener and no combat. They are ignored.
+- **Empty files.** The character selection screen writes files without a listener, combat, or a character ID in the name. They are ignored.
 - **Timestamps** are EVE time (UTC) at 1-second resolution.
   - Logs written on the same PC agree within ±2 s, and they match the server's killmail times to within about a second.
   - We don't yet know how far clocks drift between different players' PCs, so the plugin estimates each log's clock offset and aligns logs before combining them (see the log panel in Feature 4, and De-duplication under Metric definitions).
@@ -54,7 +54,7 @@ This section was checked against about 16,000 local logs (2022–2026), five log
 
 ### Who is who
 
-- **Damage lines** (hits and misses) label pilots `Pilot[CORP](Ship)` on every client. The bracket holds the **corporation** ticker.
+- **Damage lines** label pilots `Pilot[CORP](Ship)` on every client. The bracket holds the **corporation** ticker. Misses give only the pilot's name.
   - The ticker and ship are always written to the file. The combat log's "show ship" and "show ticker" options only change the popup on screen.
   - Only the message text changes with the client's language.
 - **Rep, cap, neut, jam and tackle lines** name actors with the listener's **overview ship label**, so they look different from client to client:
@@ -103,20 +103,20 @@ This section was checked against about 16,000 local logs (2022–2026), five log
 
 - **Contributors.** Anyone who uploaded a log that is part of a fight can edit that fight. Merging two fights needs edit rights on both.
 - **History.** Every edit and every deletion is recorded in the fight's history.
-- **Logs for other people's characters** (uploaded with `upload_any_log`) never count as evidence for which side is friendly.
+- **Logs for other people's characters** (uploaded with `upload_any_log`) don't make their listener friendly when nobody in the Auth owns the character. What such a log shows still counts as evidence, as with any other log.
 
 ## Core concepts
 
 - **Log**: one uploaded file. It has one listener character and a time range. If the same file is uploaded twice, both uploaders get credit.
 - **Engagement**: one stretch of PvP combat inside a single log. A gap with no combat starts a new engagement.
 - **Fight**: one or more engagements, from one or more logs, that cover the same battle.
-- **Participant**: a character, an NPC, or an unresolved ship-type-only actor such as "Unknown Loki", together with their ship(s) and a side.
+- **Participant**: a character, a structure, a drone, or an unresolved ship-type-only actor such as "Unknown Loki", together with their ship(s) and a side.
 - **Side**: one of:
   - Friendly
   - Hostile
   - Extra hostile sides, when killmails show a third party
   - Unknown
-- **Related kill**: a killmail connected to the fight's pilots that happened just outside the fight's time window or in a neighbouring system.
+- **Related kill**: a killmail connected to the fight's pilots that happened just outside the fight's time window or in another system.
 
 ## Features
 
@@ -128,13 +128,13 @@ This section was checked against about 16,000 local logs (2022–2026), five log
   - are in English
 
   Empty character-select files are skipped. The page says how many files it skipped, and why. The server decides what counts as PvP.
-- **Per-file results:** *joined fight X*, *created new fight*, *no PvP found*, *rejected: listener not your character*, or *duplicate (credited to you too)*. A duplicate of a log whose processing failed or never finished is queued again, and says so.
+- **Per-file results:** *parsed*, with links to the log's fights, *no PvP found*, *rejected: listener not your character*, or *failed*. A duplicate first says *already uploaded, credited to you too*, and then shows the result of the stored log. A duplicate of a log whose processing failed or never finished is queued again, and says so.
 - **Duplicates:**
   - An identical file is stored once, and the second uploader is credited too.
   - A longer copy of the same session replaces the shorter one.
   - A shorter copy changes nothing.
 - **Logs with no PvP** are kept hidden for 30 days, so that a parser upgrade can still find PvP in them. After that they are deleted.
-- **Raw files are kept**, so fights can be re-parsed when the parser improves. The UI shows the combat events, plus the fleet and system context the analysis used.
+- **Raw files are kept**, so fights can be re-parsed when the parser improves. The UI shows the combat events.
 - **Deleting a log** recalculates its fights and is recorded in their history. If a fight loses its last log:
   - It is deleted, unless someone curated it.
   - Curated means it has notes, tags, a manual title, edits or Discord posts. A curated fight stays as an empty record.
@@ -147,8 +147,8 @@ This section was checked against about 16,000 local logs (2022–2026), five log
 
 ### 2. Fight detection & grouping (automatic, editable)
 
-- **Engagements.** In each log, PvP combat separated by more than a configurable quiet gap (default about 5 minutes) becomes a separate engagement.
-- **Joining.** Engagements from different logs join the same fight when their time windows overlap (within a tolerance) and they share participants. New uploads join existing fights automatically.
+- **Engagements.** In each log, PvP combat separated by more than a configurable quiet gap (default about 5 minutes) becomes a separate engagement. A stretch with fewer than 5 PvP events (configurable) is dropped, and a log with nothing else counts as one with no PvP.
+- **Joining.** Engagements from different logs join the same fight when their time windows overlap (within a tolerance) and they share participants. A log that names no pilots joins the fight it shares the most time with. New uploads join existing fights automatically.
 - **Automatic merging never touches a curated fight**, meaning one that anyone has edited.
 - **Parsing a log again**, or replacing it with a longer copy, keeps its fights. Their links, titles, notes and choices stay, and so do splits and moves made by hand.
 - **Auto title:** `YYYY-MM-DD HH:MM — <friendly label> vs <largest hostile alliance or corp> [— System]`. The friendly label comes from a setting, and defaults to the friendly side's largest alliance ticker.
@@ -179,16 +179,16 @@ This section was checked against about 16,000 local logs (2022–2026), five log
 **Results:**
 - **Output:** Friendly, Hostile and Unknown.
   - Extra hostile sides (third parties) appear only when killmails show hostile groups fighting each other.
-  - Anything the evidence doesn't settle goes to Unknown, never to a guessed side.
-- **Likely-friendly hint.** A group that only ever exchanged smartbomb hits with us, in both directions, while we were shooting other groups, gets the hint "likely friendly (smartbomb contact only)". It stays Unknown until killmails, an ally setting or a curator places it.
+  - A group that the evidence doesn't settle goes to Unknown, never to a guessed side.
+- **Likely-friendly hint.** A group that only ever exchanged smartbomb hits with us, in both directions, gets the hint "likely friendly (smartbomb contact only)". It stays Unknown until killmails, an ally setting, a curator or a contributor places it.
 - **With a single log**, sides are Friendly, Hostile or Unknown. Killmails often settle the rest (see the acceptance scenarios).
 
 **Ship-type-only actors** ("repped by Loki"):
 - **Crediting is per action.** When another log names who did it, the action goes to that pilot. The rest of the label is credited to a pilot only when exactly one candidate remains: on the same side, flying that ship at the time, and not ruled out by their own log. A pilot whose log shows no matching rep didn't send it. When their log covers only some of the actions, they could have sent the others, so nobody is credited.
-- **Otherwise** it is shown as *Unknown Loki (friendly)*.
-- **Manual attribution.** Curators can attribute an unknown actor to a pilot, and undo that. This never takes actions from pilots whom a log names.
+- **Otherwise** it is shown as *Unknown Loki (friendly)*. Reps and cap transfers with the listener put it on the listener's side. Neuts, jams and tackle with the listener put it on the first hostile side, if the listener is one of ours. In all other cases it is on Unknown.
+- **Manual attribution.** Curators and contributors can attribute an unknown actor to a pilot, and undo that. This never takes actions from pilots whom a log names.
 
-**Manual changes:** curators can move participants or whole groups between sides and rename sides. These changes survive re-parses and new uploads.
+**Manual changes:** curators and contributors can move participants or whole groups between sides and rename sides. These changes survive re-parses and new uploads.
 - A single pilot moves alone. A moved alliance or corporation includes its pilots from later uploads.
 - The latest choice counts, and a move can be undone.
 
@@ -196,43 +196,49 @@ This section was checked against about 16,000 local logs (2022–2026), five log
 
 - **Header:**
   - title, EVE-time window and duration
-  - the system and where it came from: zKillboard, a log, or a curator, or "J-space, system unknown"
-  - sides with pilot counts and ship-class mix
-  - losses and ISK per side, plus related kills
+  - the system and where it came from: zKillboard, a log, or a curator, or "J-space, system unknown", or "unknown"
+  - sides with pilot counts, except Unknown, whose pilots are in the tables below
+  - losses and ISK per side. The kill list further down the page also has the losses on Unknown and the related kills
   - number of logs and coverage (for example "12 of 41 friendly pilots uploaded")
-- **Timeline chart:** time-bucketed series (5s / 10s / 30s / 1m selectable) for damage, reps, neuts/nos, jams and tackle, each split into in and out, plus friendly fire and damage to missiles as their own series.
+- **Timeline chart:** time-bucketed series (5s / 10s / 30s / 1m selectable) for damage, reps, neuts/nos, cap transfers, jams and tackle, each split into in and out, plus friendly fire and damage to missiles as their own series. A series shows only when there is something to draw.
   - "In" and "out" are relative to the selected perspective: a whole side (default: friendly), one pilot, or one log.
-  - Killmail markers appear on the time axis, with related kills marked as such. Clicking a bucket shows the underlying events of the selected perspective.
+  - Killmail markers appear on the time axis for the kills in the time that the chart covers. Hovering over one shows who lost what, and whether it is a related kill. Clicking a bucket shows the underlying events of the selected perspective.
 - **Per-side tables:** one row per pilot, sortable, with a totals row. Columns:
   - Ship(s)
   - Damage dealt and taken, and friendly fire dealt and taken
   - Damage dealt to missiles in flight, when the fight has any
-  - Hit % plus a hit-quality breakdown, for turrets, drones and fighters only. Missiles, smartbombs and bombs never miss, so they show "n/a"
-  - Reps given and received (shield/armor/hull) and cap transfers
+  - Hit %, for turrets, drones and fighters only. Missiles, smartbombs and bombs never miss, so they show "n/a". Hovering shows hits, misses and the number of hits per quality (Wrecks to Grazes)
+  - Reps given and received, and cap transfers given and received
   - Neut and nos GJ, out and in
   - Jams, out and in
   - Points and scrams applied and received
   - Logged? (whether this pilot uploaded a log)
-  - Expanding a row shows breakdowns by weapon and by target.
-- **Cell states.** Every cell shows how complete it is. A legend explains the four states:
+  - Clicking a pilot's name opens the drill-down, with breakdowns by weapon and by target.
+- **Cell states.** Every cell shows how complete it is. The legend of each table names the grey and italic cells, and the help page explains all four states:
   - *complete*: the pilot uploaded a log
-  - *partial*: only what touched uploaders
+  - *partial* (grey): only what touched uploaders
   - *n/a*: the metric doesn't apply
-  - *unattributed*: ship-type-only actions that couldn't be credited to anyone
-- **Targets table:** for each pilot that took damage, it shows the following. This shows whether focus fire, and the logi answering it, worked.
+  - *unattributed* (italic): ship-type-only actions that couldn't be credited to anyone
+- **Targets table:** tells whether focus fire, and the logi answering it, worked. It has the 100 pilots that took the most damage, each with:
   - time from first hit to death or last hit
   - total damage taken from other sides, and from the pilot's own side
   - number of shooters on other sides
   - reps received over that window
-- **Per-pilot drill-down:** that pilot's own timeline, targets, weapons, who repped them and who ewar'd them.
-- **Log panel:** every contributing log with its listener, uploaders, time range, event counts, parse warnings, and estimated clock offset (flagged when large). A log whose overview label can't be read says so, here and on *My logs*, with a link to the help page.
+- **Per-pilot drill-down:** a pop-up with that pilot's ships, weapons, targets, who damaged them, who repped them and who ewar'd them, and their first 300 events.
+  - The weapons table has a hit % per weapon. A line below it counts the pilot's hits by quality.
+  - The lists of targets and of other pilots show the top 25 each.
+  - The pilot's timeline is the chart of the page, with the pilot as the perspective.
+- **Log panel:** every contributing log with its listener, uploaders, time range, event counts, number of different parse warnings, and estimated clock offset (flagged when large). A log whose overview label can't be read says so, here and on *My logs*, with a link to the help page.
+  - The time range runs from the log's first to its last event in this fight, corrected for its clock offset. Hovering shows the range of the whole log.
+  - The event counts are for the whole log: the combat lines that were understood, and all combat lines.
   - Any viewer can toggle logs on or off. This is a local view filter and changes nothing for other people.
   - Curators and contributors can mark a log *excluded* for everyone, with a reason. This counts in that fight only, not in others the log is in. Viewers can still re-include it locally.
+  - Curators can delete a log for everyone, from every fight it is in, after a confirmation.
   - All numbers, charts and tables recalculate from the active log set.
 
 ### 5. Browse & search
 
-- **The fight list** is newest first. Each row shows date, title, system, duration, pilots per side, losses and ISK, and number of logs.
+- **The fight list** is newest first. Each row shows date, title, system, duration, pilots, losses and ISK per side (except Unknown), and number of logs.
 - **Filters:**
   - Date range
   - System or region
@@ -246,16 +252,17 @@ This section was checked against about 16,000 local logs (2022–2026), five log
 
 ### 6. zKillboard linking
 
-- **Finding kills.** For each fight, find killmails that involve its resolved participants and fall inside the time window covered by its logs.
-- **Widening the window.** Kills within 15 minutes of the fight that share at least two pilots with it are added as well, for up to two rounds. This catches the tackler who died just before the main fight.
+- **Finding kills.** For each fight, find killmails that involve its resolved participants and fall inside the log window: from 2 minutes before the first event in its logs to 5 minutes after the last.
+- **Widening the window.** Kills within 15 minutes of that window that share at least two pilots with the fight are added as well, for up to two rounds. This catches the tackler who died just before the main fight.
 - **What kills provide:** the system (the most common one among kills inside the log window), losses, ISK destroyed, side evidence, and markers on the timeline. Each kill links to its zKillboard page.
 - **Related kills.** Kills in other systems, or outside the log window, are shown as related. Pilots who are only on related kills are not listed or counted as pilots of the fight.
 - **One fight per kill.** After a split, each kill belongs to one half only, by its time. When two fights from the same logs both have a kill, it belongs to the one whose logs name more than one of its pilots, or else to the one it is closer to in time. A kill during both can count in both.
 - **Where the system comes from**, in order of trust:
-  1. A curator, until the *System* field is emptied.
+  1. A curator or contributor, until the *System* field is emptied.
   2. zKillboard.
-  3. A log, but only if no wormhole jump could have happened since the log's last system line.
-  4. "J-space, system unknown".
+  3. The last system line of the logs, unless a log hints at a wormhole or J-space after it.
+  4. "J-space, system unknown", when a log has such a hint.
+  5. "unknown", when the logs have neither.
 - **Re-checks.** Recent fights are checked again 1, 6 and 24 hours after they ended, because kills reach zKillboard with a delay. A fight is also checked again whenever its logs change.
 
 ### 7. Discord posting (explicit only)
@@ -281,7 +288,7 @@ This section was checked against about 16,000 local logs (2022–2026), five log
   - A log uploaded for a deleted fight joins it and stays hidden. *My logs* tells uploaders which of their logs are in a deleted fight.
   - After 7 days (configurable) the fight is deleted for good, with its logs. A curator can do that earlier.
   - A log that another fight also uses is kept, without the deleted fight's part. Re-parsing it does not bring the fight back.
-- **Each change** records who made it, when, and what changed. That includes log deletions and merges; a merge also records where the absorbed fight now redirects.
+- **Each change** to a fight records who made it, when, and what changed (for the notes, only that they were edited). That includes log deletions and merges; a merge also records where the absorbed fight now redirects.
 
 ## Metric definitions
 
@@ -289,16 +296,30 @@ This section was checked against about 16,000 local logs (2022–2026), five log
   - Damage to missiles in flight is its own figure and never counts as damage dealt. Bombs and probes in flight count as missiles here. Missiles fired by NPCs are left out, like every other NPC event.
   - Damage to drones, deployables and structures is tracked separately and left out of pilot totals by default (toggle available).
   - Friendly fire (damage between pilots on the same side) is shown separately and doesn't count as damage dealt or taken.
-- **Hit %:** landed hits ÷ (landed hits + misses), per weapon group, for turrets, drones and fighters only. It is shown with the hit-quality distribution. For pilots who didn't upload, incoming hit % is partial.
+- **Hit %:** landed hits ÷ (landed hits + misses), per pilot and per weapon, for turrets, drones and fighters only. It is shown with the number of hits per quality. For pilots who didn't upload, it covers only their shots at uploaders.
 - **Reps:** HP restored by remote shield, armor and hull reps. **Cap transfers** are shown separately.
 - **Neuts / nos:** GJ neutralized or drained.
-- **Jams:** the number of successful jam events in and out. Jams are shown on the timeline as spans when the cycle length can be inferred.
-- **Tackle:** warp scramble and warp disruption attempts, counted overall and as unique targets. Counts are exact for pilots who uploaded and partial for everyone else.
+- **Jams:** the number of successful jam events in and out.
+- **Tackle:** the number of warp scramble and warp disruption attempts in and out. Counts are exact for pilots who uploaded and partial for everyone else.
 - **De-duplication:** logs are first aligned in time. Then any event seen by more than one log is counted once. That includes third-party tackle that several pilots saw.
 
 ## Out of scope for v1
 
 Desktop auto-uploader, public or unlisted share links, live in-fight streaming, fit analysis, chat logs, and automated "why we lost" narratives. These are candidates for later versions.
+
+## Not built yet
+
+- The ship-class mix of each side in the fight page's header.
+- Reps split into shield, armor and hull on the fight page.
+- Jams on the timeline as spans, when the cycle length can be inferred.
+- Tackle counted as unique targets, besides the number of attempts.
+- Incoming hit %: how many of the shots at a pilot landed.
+- A timeline inside the per-pilot drill-down.
+- A mark on losses that were friendly fire.
+- The "likely friendly" hint only when our pilots were shooting others at the time.
+- The fleet and system context that the analysis used, shown in the UI.
+- Whether an uploaded log joined an existing fight or created a new one, in the per-file results.
+- A record of what changed in the notes, and of changes to the list of allies.
 
 ## Acceptance scenarios (to verify once built)
 
@@ -326,8 +347,8 @@ The fight of 2026-10-25 in J-space system 31001176 is the reference. Five of its
    - NPE. stays Unknown.
    - The system is 31001176.
    - Kmcpilot's Sabre, lost at 20:14:34 in J-space system 31002133, appears as a related kill. The 20:06:46 Omen Navy Issue loss does not belong to the fight.
-   - Luigi mon-de-sound's capsule appears as a friendly-fire loss.
-4. **Upload rights.** A log for a character you don't own is rejected without `upload_any_log` and accepted with it. That log never makes its listener's side friendly.
+   - Luigi mon-de-sound's capsule, killed by our own side, appears as a friendly loss.
+4. **Upload rights.** A log for a character you don't own is rejected without `upload_any_log` and accepted with it. When nobody in the Auth owns the character, uploading the log doesn't make its listener's side friendly.
 5. **Log toggles.** Toggling a log off as a viewer changes the numbers for you only. Excluding it as a curator changes them for everyone, also in the header, the fight list and Discord posts, and the history records it. Another fight with the same log doesn't change.
 6. **Search.** Searching by an enemy corp ticker, an enemy alliance ticker (-PS-) or a ship type finds the fight.
 7. **Merging and deleting:**

@@ -681,6 +681,8 @@ class AggregateTest(TestCase):
         ]
         self.store = fight_store(rows, self.actors)
         self.store.column("dup_group")[0] = self.store.column("dup_group")[12] = 0
+        self.store.column("quality")[0] = self.store.column("quality")[12] = int(Quality.WRECKS)
+        self.store.column("quality")[13] = int(Quality.HITS)  # the bomb on the drone
         self.participants = {
             "p:us": {"name": "Us", "kind": "pilot", "side": 10, "has_log": True},
             "p:mate": {"name": "Mate", "kind": "pilot", "side": 10, "has_log": True},
@@ -706,6 +708,7 @@ class AggregateTest(TestCase):
         self.assertEqual(rows["p:us"]["hits"], 1)
         self.assertEqual(rows["p:us"]["misses"], 1)
         self.assertEqual(rows["p:us"]["hit_pct"], 50.0)
+        self.assertEqual(rows["p:us"]["quality"], [0, 0, 0, 0, 0, 0, 1])
         self.assertEqual((rows["p:us"]["ff_out"], rows["p:us"]["ff_in"]), (30, 0))
         self.assertEqual((rows["p:mate"]["ff_in"], rows["p:mate"]["damage_in"]), (30, 0))
         self.assertEqual(rows["p:us"]["missile_out"], 900)
@@ -785,11 +788,13 @@ class AggregateTest(TestCase):
             {k: weapons["Bomb"][k] for k in ("damage", "ff", "missile", "non_ship")},
             {"damage": 0, "ff": 30, "missile": 900, "non_ship": 40},
         )
+        self.assertEqual(weapons["Gun"]["quality"], [0, 0, 0, 0, 0, 0, 1])
         self.assertEqual(breakdown["targets"], [{"name": "Foe", "value": 500}])
         # Counting drones and structures moves the drone into the damage, never the missile.
         with_non = pilot_breakdown(self.store, self.participants, {1, 2}, "p:us", include_non_ships=True)
         bomb = {w["name"]: w for w in with_non["weapons"]}["Bomb"]
         self.assertEqual((bomb["damage"], bomb["missile"], bomb["non_ship"]), (40, 900, 0))
+        self.assertEqual(bomb["quality"], [0] * 7)  # it can't miss, so how well it hit says nothing
         self.assertEqual(with_non["targets"], [{"name": "Foe", "value": 500}, {"name": "Hobgoblin II", "value": 40}])
         log_two = pilot_breakdown(self.store, self.participants, {1, 2}, "p:us", only_log=2)
         self.assertEqual([(w["name"], w["damage"]) for w in log_two["weapons"]], [("Gun", 500)])

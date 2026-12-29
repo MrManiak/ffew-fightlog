@@ -40,7 +40,7 @@ Messages carry client markup: `<color=0xAARRGGBB>`, `<b>`, `<u>`, `<font size=N>
 
 Two different label styles name the other party.
 
-**Damage and miss lines** always use `Pilot[CORP](Ship)`, whatever the client's settings. The ticker in brackets is the corporation's. Non-pilots use the same shape:
+**Damage lines** always use `Pilot[CORP](Ship)`, whatever the client's settings. The ticker in brackets is the corporation's. Non-pilots use the same shape:
 
 | Label | Actor |
 |---|---|
@@ -131,7 +131,7 @@ Details that matter:
 - **Nos direction comes from the sign and the preposition:** `+N … from X` means you drained X, `-N … to X` means X drained you. Amounts of `0` and `-0` are common, because a nos only drains a target whose capacitor percentage is higher than its owner's.
 - **Rep and cap amounts** can carry a sign (`-0 remote capacitor transmitted…`).
 - **Separators:** `Label - Module` and `Label - - Module` both appear. The double dash comes from labels that end in ` -`. The parser splits on the last ` - ` outside brackets, so names containing ` - ` (structures) survive.
-- **The listener's own ship** never appears in its own log. It comes from other logs, killmails and ship-only attribution.
+- **The listener's own ship** never appears in its own log. It comes from other logs and killmails.
 - **Wormhole jumps** are never logged.
 
 Every one of the corpus's 1,728,346 combat lines parses, and so do all 2,082 shapes in the fixture.
@@ -140,9 +140,9 @@ Events by kind in the corpus: damage 1,219,976; miss 190,333; cap 79,288; armor 
 
 ## Context lines
 
-Non-combat lines the analysis uses (`fightlog/parser/context.py`):
+Non-combat lines the parser stores with each log (`fightlog/parser/context.py`). The analysis uses all of them except reships, clone jumps and kills:
 
-| Type | Message | Used for |
+| Type | Message | What it tells |
 |---|---|---|
 | `None` | `Jumping from <system> to <system>` | the system the listener is in |
 | `None` | `Undocking from <station> to <system> solar system.` | the same |

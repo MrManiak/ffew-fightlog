@@ -174,6 +174,16 @@ class FiveLogsTest(TestCase):
         self.assertTrue(all(abs(o) <= 1 for o in offsets), offsets)
         self.assertTrue(self.fight.summary["offset_evidence"])
 
+    def test_the_log_panel_goes_by_the_clock_of_the_fight(self):
+        """One log is a second off. The panel takes that off as the rebuild did, so the logs span the fight."""
+        self.assertEqual({abs(offset) for offset in self.fight.summary["offsets"].values()}, {0, 1})
+        CombatLog.objects.update(clock_offset=9)  # as if another fight with these logs had been rebuilt since
+        self.client.force_login(self.user)
+        logs = self.client.get(self.fight.get_absolute_url()).context["logs"]
+        starts, ends = zip(*(log.span for log in logs))
+        self.assertEqual((min(starts), max(ends)), (self.fight.start_at, self.fight.end_at))
+        self.assertEqual({str(log.pk): log.clock_offset for log in logs}, self.fight.summary["offsets"])
+
     def test_paidprogramming_never_gets_the_reps(self):
         loki_reppers = self.fight.participants.filter(
             kind=Participant.Kind.SHIP_ONLY, ships="Loki", key__contains="friendly_act"

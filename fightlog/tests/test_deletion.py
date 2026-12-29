@@ -1,5 +1,6 @@
 """Deleting fights: mark as deleted, restore, purge, and what everyone sees in between."""
 
+import re
 from datetime import timedelta
 from unittest import mock
 
@@ -615,6 +616,57 @@ class DeletionViewTest(ViewTestCase):
     def test_help_explains_deleted_fights(self):
         self.login(self.member)
         self.assertContains(self.client.get(reverse("fightlog:help")), "For 7 days a curator can still restore it")
+
+
+class LogPanelTest(DeletionTestCase):
+    """The list of logs on the fight page."""
+
+    def panel(self, user, fight: Fight) -> str:
+        self.client.force_login(user)
+        page = self.client.get(fight.get_absolute_url()).content.decode()
+        return page[page.index('id="log-panel"') : page.index("</table>", page.index('id="log-panel"'))]
+
+    def test_when_each_log_saw_the_fight(self):
+        """The log's stretch in this fight, by the clock of the chart, with the whole log's behind it."""
+        self.assertIn(">20:19:00–20:19:07<", self.panel(self.user, self.early))
+        # The offset counts that this fight was built with. The log itself has the one of the fight rebuilt last.
+        Fight.objects.filter(pk=self.early.pk).update(summary={"offsets": {str(self.shared.pk): 3}})
+        Fight.objects.filter(pk=self.late.pk).update(summary={"offsets": {str(self.shared.pk): 0}})
+        CombatLog.objects.filter(pk=self.shared.pk).update(clock_offset=9)
+        self.early.refresh_from_db()
+        panel = self.panel(self.user, self.early)
+        self.assertIn(">20:18:57–20:19:04<", panel)
+        self.assertIn("The whole log: 2026-10-25 20:18:57 to 2026-10-25 22:40:04", panel)
+        self.assertIn(">3s<", panel)
+        self.assertIn(">20:19:00–20:19:07<", panel)  # the other log
+        panel = self.panel(self.user, self.late)
+        self.assertIn(">22:40:00–22:40:07<", panel)
+        self.assertIn(">0s<", panel)
+
+    def test_only_curators_get_a_delete_button(self):
+        url = reverse("fightlog:delete_log", args=[self.single.pk])
+        self.assertIn(url, self.panel(self.user, self.early))
+        contributor = make_user("contributor")
+        CombatLogUpload.objects.create(log=self.single, user=contributor)
+        panel = self.panel(contributor, self.early)
+        self.assertIn("Exclude for everyone", panel)  # may edit the fight, and has the button in My logs
+        self.assertNotIn(url, panel)
+        self.assertNotIn(url, self.panel(self.user, self.delete()))  # restore it first
+
+    def test_deleting_a_log_goes_back_to_a_page_that_stays(self):
+        def after(fight):
+            return re.findall('name="next" value="([^"]*)"', self.panel(self.user, fight))
+
+        early, late, index = self.early.get_absolute_url(), self.late.get_absolute_url(), reverse("fightlog:index")
+        self.assertEqual(after(self.early), [early, early])
+        self.assertEqual(after(self.late), [index])  # its only log: the fight goes with it
+        response = self.client.post(reverse("fightlog:delete_log", args=[self.shared.pk]), {"next": index})
+        self.assertRedirects(response, index)
+        self.assertFalse(CombatLog.objects.filter(pk=self.shared.pk).exists())
+        self.assertEqual(after(self.early), [index])
+        curation.set_notes(self.early, "keep it", self.user)
+        self.assertEqual(after(self.early), [early])
+        self.assertEqual(self.client.get(late).status_code, 200)  # until the rebuild
 
 
 class DeletedAccountTest(DeletionTestCase):

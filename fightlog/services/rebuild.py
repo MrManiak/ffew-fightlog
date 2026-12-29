@@ -3,6 +3,7 @@
 from collections import Counter, defaultdict
 from datetime import datetime
 from datetime import timezone as dt_timezone
+from typing import NamedTuple
 
 from django.db import transaction
 from django.db.models import F
@@ -28,6 +29,7 @@ from fightlog.models import (
     Fight,
     FightData,
     FightDataChunk,
+    FightKillmail,
     FriendlyEntity,
     Participant,
     ParticipantShip,
@@ -214,6 +216,14 @@ def friendly_groups() -> set[str]:
     return {f"{kinds[e.entity_type]}:{e.entity_id}" for e in FriendlyEntity.objects.all()}
 
 
+class Identities(NamedTuple):
+    by_key: dict[str, dict]  # participant key → what ``identify`` found
+    killmail_links: list[FightKillmail]
+    km_names: dict[int, str]  # character ID → name, of everyone on the killmails
+    on_core_kills: set[str]  # participant keys
+    owned_ids: set[int]  # the character IDs in ``by_key`` that are registered in Alliance Auth
+
+
 class FightRebuilder:
     def __init__(self, fight: Fight):
         self.fight = fight
@@ -252,82 +262,10 @@ class FightRebuilder:
         used_rows = [i for i, log_id in enumerate(store.column("log_id")) if log_id in used_logs]
         start, end = times[used_rows[0]], times[used_rows[-1]]
 
-        # 2. Identities: labelled pilot names → ESI, killmail participants → names.
-        pilot_names = {
-            info["name"]
-            for key, info in actor_info.items()
-            if key.startswith("p:") and info.get("name") and info.get("kind") in PARTY_KINDS
-        }
-        zkb.drop_stray_kills(fight)
-        killmail_links = list(fight.fight_killmails.select_related("killmail"))
-        km_char_ids = set()
-        for link in killmail_links:
-            km = link.killmail
-            km_char_ids.add(km.victim_character_id)
-            km_char_ids.update(a.get("character_id") for a in km.attackers)
-        km_names = resolve.resolve_character_ids(km_char_ids) if km_char_ids else {}
-        # No log shows the corporation of these, the uploaders above all. One who joined since we last asked
-        # would bring his former alliance to our side.
-        unlabelled = {info.get("name") for info in actor_info.values() if not info.get("corp")}
-        resolve.resolve_names(pilot_names & unlabelled, since=_dt(start))
+        # 2. Identities.
+        who = self._identities(actor_info, hull_obs, logs.values(), listener_keys, _dt(start))
+        identity = who.by_key
 
-        # Killmail affiliations are historical: they win for pilots on this fight's killmails.
-        km_affiliation: dict[str, tuple] = {}
-        on_core_kills: set[str] = set()
-        for link in killmail_links:
-            km = link.killmail
-            entries = [
-                (km.victim_character_id, km.victim_corporation_id, km.victim_alliance_id, km.victim_ship_type_id, True)
-            ]
-            entries += [
-                (a.get("character_id"), a.get("corporation_id"), a.get("alliance_id"), a.get("ship_type_id"), False)
-                for a in km.attackers
-            ]
-            is_core = link.role == "core"
-            for cid, corp_id, alliance_id, ship_id, _ in entries:
-                key = f"p:{km_names.get(cid)}"
-                if cid not in km_names or not (is_core or key in actor_info):
-                    continue  # who is on related kills only was not in this fight
-                km_affiliation[key] = (cid, corp_id, alliance_id)
-                if is_core:
-                    on_core_kills.add(key)
-                ship = self.catalog.by_id(ship_id)
-                if ship:
-                    t = int(km.time.timestamp())
-                    hull_obs.append((key, ship.name, t, t, None))
-        for key in km_affiliation:
-            if key not in actor_info:
-                actor_info[key] = {"key": key, "kind": ActorKind.PILOT, "name": key[2:], "from_killmail": True}
-        resolved = resolve.resolve_names(pilot_names | {key[2:] for key in km_affiliation})
-
-        corp_ids, alliance_ids = set(), set()
-        for rn in resolved.values():
-            corp_ids.add(rn.corporation_id)
-            alliance_ids.add(rn.alliance_id)
-        for cid, corp_id, alliance_id in km_affiliation.values():
-            corp_ids.add(corp_id)
-            alliance_ids.add(alliance_id)
-        corp_ids.discard(None)
-        alliance_ids.discard(None)
-        corps = resolve.corporations(corp_ids)
-        alliance_ids.update(c.alliance_id for c in corps.values() if c.alliance_id)
-        alliances = resolve.alliances(alliance_ids)
-        identity = identify(actor_info, resolved, km_affiliation, corps, alliances, _dt(start))
-        owned_ids = set(
-            CharacterOwnership.objects.filter(
-                character__character_id__in=[i["character_id"] for i in identity.values() if i["character_id"]]
-            ).values_list("character__character_id", flat=True)
-        )
-        listener_ids = {log.listener_character_id for log in logs.values() if log.listener_character_id}
-        owned_listener_ids = set(
-            CharacterOwnership.objects.filter(character__character_id__in=listener_ids).values_list(
-                "character__character_id", flat=True
-            )
-        )
-        for log in logs.values():
-            key = listener_keys[log.pk]
-            if key in identity and log.listener_character_id:
-                identity[key]["character_id"] = identity[key]["character_id"] or log.listener_character_id
         # 3. Hulls, then cross-log duplicates. Matching names ship-only actors event by event.
         hulls = HullTimeline()
         for key, ship, first, last, log_id in hull_obs:
@@ -355,8 +293,7 @@ class FightRebuilder:
                 ident["alliance_id"],
                 ident["alliance_ticker"],
                 allies,
-                aa_owned=bool(ident["character_id"])
-                and (ident["character_id"] in owned_ids or ident["character_id"] in owned_listener_ids),
+                aa_owned=ident["character_id"] in who.owned_ids,
                 has_log=key in uploaders,
             )
             for key, ident in identity.items()
@@ -372,17 +309,17 @@ class FightRebuilder:
                         if f"p:{member}" in parties:
                             fleet_pairs.append((listener_keys[log.pk], f"p:{member}"))
         killmail_evidence = []
-        for link in killmail_links:
+        for link in who.killmail_links:
             if link.role != "core":
                 continue
             km = link.killmail
             total = sum(a.get("damage_done", 0) for a in km.attackers) or 1
             attackers = []
             for a in km.attackers:
-                name = km_names.get(a.get("character_id"))
+                name = who.km_names.get(a.get("character_id"))
                 if name:
                     attackers.append((f"p:{name}", a.get("damage_done", 0) / total, bool(a.get("aoe_suspect"))))
-            victim = km_names.get(km.victim_character_id)
+            victim = who.km_names.get(km.victim_character_id)
             killmail_evidence.append(KillmailEvidence(f"p:{victim}" if victim else None, attackers))
         overrides = {o.participant_key: o for o in SideOverride.objects.filter(fight=fight).select_related("side")}
         pinned = {k: o.side.order if o.side else None for k, o in overrides.items()}
@@ -479,13 +416,13 @@ class FightRebuilder:
                 attributions,
                 hulls,
                 listener_keys,
-                owned_ids | owned_listener_ids,
+                who.owned_ids,
             )
             self._link_victims()
             self._save_system_and_title(list(used_logs.values()), start, end, sides)
             self._save_store(store)
             fight.start_at, fight.end_at = _dt(start), _dt(end)
-            counted = {actor["key"] for actor in evidence.actors} | on_core_kills if active else set()
+            counted = {actor["key"] for actor in evidence.actors} | who.on_core_kills if active else set()
             listeners = {listener_keys[log_id] for log_id in active}
             missing_since = (fight.summary or {}).get("lookups_missing_since")
             fight.summary = self._summary(store, active, counted, listeners, offsets, offset_evidence)
@@ -498,6 +435,81 @@ class FightRebuilder:
             fight.built_version = started_version
             fight.save(update_fields=REBUILT_FIELDS)
         return fight
+
+    def _identities(
+        self, actor_info: dict[str, dict], hull_obs: list[tuple], logs, listener_keys: dict[int, str], at: datetime
+    ) -> Identities:
+        """Who everyone was at the time of the fight: labelled pilot names → ESI, killmail participants → names.
+
+        Adds the pilots who are only on killmails to ``actor_info``, and the hulls on killmails to ``hull_obs``."""
+        pilot_names = {
+            info["name"]
+            for key, info in actor_info.items()
+            if key.startswith("p:") and info.get("name") and info.get("kind") in PARTY_KINDS
+        }
+        zkb.drop_stray_kills(self.fight)
+        killmail_links = list(self.fight.fight_killmails.select_related("killmail"))
+        km_char_ids = set()
+        for link in killmail_links:
+            km = link.killmail
+            km_char_ids.add(km.victim_character_id)
+            km_char_ids.update(a.get("character_id") for a in km.attackers)
+        km_names = resolve.resolve_character_ids(km_char_ids) if km_char_ids else {}
+        # No log shows the corporation of these, the uploaders above all. One who joined since we last asked
+        # would bring his former alliance to our side.
+        unlabelled = {info.get("name") for info in actor_info.values() if not info.get("corp")}
+        resolve.resolve_names(pilot_names & unlabelled, since=at)
+
+        # Killmail affiliations are historical: they win for pilots on this fight's killmails.
+        km_affiliation: dict[str, tuple] = {}
+        on_core_kills: set[str] = set()
+        for link in killmail_links:
+            km = link.killmail
+            entries = [
+                (km.victim_character_id, km.victim_corporation_id, km.victim_alliance_id, km.victim_ship_type_id, True)
+            ]
+            entries += [
+                (a.get("character_id"), a.get("corporation_id"), a.get("alliance_id"), a.get("ship_type_id"), False)
+                for a in km.attackers
+            ]
+            is_core = link.role == "core"
+            for cid, corp_id, alliance_id, ship_id, _ in entries:
+                key = f"p:{km_names.get(cid)}"
+                if cid not in km_names or not (is_core or key in actor_info):
+                    continue  # who is on related kills only was not in this fight
+                km_affiliation[key] = (cid, corp_id, alliance_id)
+                if is_core:
+                    on_core_kills.add(key)
+                ship = self.catalog.by_id(ship_id)
+                if ship:
+                    t = int(km.time.timestamp())
+                    hull_obs.append((key, ship.name, t, t, None))
+        for key in km_affiliation:
+            if key not in actor_info:
+                actor_info[key] = {"key": key, "kind": ActorKind.PILOT, "name": key[2:], "from_killmail": True}
+        resolved = resolve.resolve_names(pilot_names | {key[2:] for key in km_affiliation})
+
+        corp_ids, alliance_ids = set(), set()
+        for rn in resolved.values():
+            corp_ids.add(rn.corporation_id)
+            alliance_ids.add(rn.alliance_id)
+        for cid, corp_id, alliance_id in km_affiliation.values():
+            corp_ids.add(corp_id)
+            alliance_ids.add(alliance_id)
+        corp_ids.discard(None)
+        alliance_ids.discard(None)
+        corps = resolve.corporations(corp_ids)
+        alliance_ids.update(c.alliance_id for c in corps.values() if c.alliance_id)
+        alliances = resolve.alliances(alliance_ids)
+        identity = identify(actor_info, resolved, km_affiliation, corps, alliances, at)
+        for log in logs:
+            key = listener_keys[log.pk]
+            if key in identity and log.listener_character_id:
+                identity[key]["character_id"] = identity[key]["character_id"] or log.listener_character_id
+        character_ids = {ident["character_id"] for ident in identity.values()} - {None}
+        owned = CharacterOwnership.objects.filter(character__character_id__in=character_ids)
+        owned_ids = set(owned.values_list("character__character_id", flat=True))
+        return Identities(identity, killmail_links, km_names, on_core_kills, owned_ids)
 
     # persistence helpers ----------------------------------------------------------
 

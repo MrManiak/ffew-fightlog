@@ -456,7 +456,7 @@ def pilot_breakdown(
 ) -> dict:
     """One pilot's weapons, targets, attackers, reps and ewar, counted by the same rules as ``aggregate``.
 
-    A weapon's ``damage``, ``hits`` and ``misses`` add up to the pilot's row in the table. What the table
+    A weapon's ``damage``, ``hits``, ``misses`` and ``quality`` add up to the pilot's row in the table. What the table
     leaves out of "Dmg out" is reported beside it: ``ff`` (friendly fire), ``missile`` (missiles in flight),
     ``non_ship`` (drones and structures, unless they are included) and ``other`` (NPCs and others outside
     the fight). Likewise ``damaged_by`` has who did "Dmg in", and ``ff_by`` who did "FF in", the pilot's own side.
@@ -471,13 +471,14 @@ def pilot_breakdown(
     weapons: dict[str, dict] = defaultdict(
         lambda: {"damage": 0, "hits": 0, "misses": 0, "ff": 0, "missile": 0, "non_ship": 0, "other": 0}
     )
+    qualities: dict[str, list[int]] = defaultdict(lambda: [0] * 7)
     targets: dict[str, int] = defaultdict(int)
     sources: dict[str, int] = defaultdict(int)
     own_side: dict[str, int] = defaultdict(int)
     reppers: dict[str, int] = defaultdict(int)
     ewar: dict[str, int] = defaultdict(int)
     seen = set()
-    for t, kind, src, tgt, module, amount, _quality, flags, _line_no, log_id, dup in store.rows():
+    for t, kind, src, tgt, module, amount, quality, flags, _line_no, log_id, dup in store.rows():
         if log_id not in active_logs or (only_log is not None and log_id != only_log):
             continue
         if window is not None and not window[0] <= t <= window[1]:
@@ -493,7 +494,8 @@ def pilot_breakdown(
         name_d = participants.get(d, {}).get("name") or display_name(actors[tgt])
         same_side = side[src] is not None and side[src] == side[tgt]
         if kind == K_DAMAGE and s == key:
-            w = weapons[store.module_name(module) or "?"]
+            weapon = store.module_name(module) or "?"
+            w = weapons[weapon]
             non_ship = bool(flags & F_NON_SHIP)
             if is_missile[tgt]:
                 w["missile"] += amount
@@ -507,6 +509,8 @@ def pilot_breakdown(
                 w["damage"] += amount
                 if flags & F_CAN_MISS:
                     w["hits"] += 1
+                    if 0 < quality < 7:
+                        qualities[weapon][quality] += 1
                 targets[name_d] += amount
         elif not is_party[tgt]:
             continue
@@ -526,7 +530,10 @@ def pilot_breakdown(
 
     shown = (w for w in weapons.items() if any(w[1].values()))
     return {
-        "weapons": sorted(({"name": k, **v} for k, v in shown), key=lambda r: (-r["damage"], -r["ff"], r["name"])),
+        "weapons": sorted(
+            ({"name": k, **v, "quality": qualities[k]} for k, v in shown),
+            key=lambda r: (-r["damage"], -r["ff"], r["name"]),
+        ),
         "targets": top(targets),
         "damaged_by": top(sources),
         "ff_by": top(own_side),

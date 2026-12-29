@@ -89,12 +89,12 @@ Every permission sits under *fightlog | general* in the admin. Assign them to st
 
 | Permission | Give it to | It allows |
 |---|---|---|
-| `basic_access` — Can browse fights and upload own logs | The Member state | The menu item; browsing and searching every fight; uploading logs of their own characters; deleting their own uploads; editing fights they contributed a log to |
+| `basic_access` — Can browse fights and upload own logs | The Member state | The menu item; browsing and searching every fight; uploading logs of their own characters; deleting logs they uploaded and logs of their own characters; editing fights they contributed a log to: title, notes, tags, system, sides, attribution, excluding logs for everyone, splitting, merging with another fight they can edit, and moving engagements to one |
 | `upload_any_log` — Can upload logs for characters they don't own | FCs | Uploading logs collected from fleet members or allies |
-| `curate_fights` — Can edit and delete any fight, delete any log and manage allies | FCs, directors | Editing any fight, excluding logs for everyone, deleting any log, deleting and restoring fights, the *Allies* page |
+| `curate_fights` — Can edit and delete any fight, delete any log and manage allies | FCs, directors | Editing any fight, deleting any log, deleting and restoring fights, the *Allies* page |
 | `post_to_discord` — Can post fights to Discord | Directors, admins | The *Post to Discord* button. Nothing is ever posted automatically |
 
-A log for a character nobody in the Auth owns is accepted from `upload_any_log` users, but it never makes its listener's side friendly.
+A log for a character nobody in the Auth owns is accepted from `upload_any_log` users, but it doesn't make its listener friendly by itself. The listener is placed by the evidence, like any other pilot.
 
 ## 6. Who counts as friendly
 
@@ -223,7 +223,7 @@ Then remove `"fightlog"` and the `fightlog_purge_expired_logs` beat entry from `
 
 ## Data and privacy
 
-Gamelogs contain other players' character names and what happened in each fight. Every member with `basic_access` can see every fight. Members can delete their own uploads at any time. Curators can delete any log. Logs without PvP are hidden, and deleted after `FIGHTLOG_NO_PVP_RETENTION_DAYS`.
+Gamelogs contain other players' character names and what happened in each fight. Every member with `basic_access` can see every fight. Members can delete logs they uploaded and logs of their own characters at any time. Curators can delete any log. Logs without PvP are hidden, and deleted after `FIGHTLOG_NO_PVP_RETENTION_DAYS`.
 
 Curators can also delete a whole fight, from its page or in bulk from the fight list:
 
