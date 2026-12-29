@@ -5,13 +5,23 @@ from datetime import datetime
 from datetime import timezone as dt_timezone
 
 from django.test import TestCase
+from django.urls import reverse
 
-from fightlog.models import CombatLog, Fight, FightKillmail, Participant
+from fightlog.models import CombatLog, Fight, FightKillmail, FriendlyEntity, Participant
 from fightlog.services import zkb
 from fightlog.services.analysis import analysis, default_active_logs, default_side, load_fight_store, pilot
-from fightlog.services.rebuild import rebuild_fight
+from fightlog.services.rebuild import mark_stale, rebuild_fight
 
-from .utils import FIGHT_DAY_AFTER, FIVE_LOGS, SAMPLE_LOG, fleet_owner, ingest_fixture, make_user, offline
+from .utils import (
+    FIGHT_DAY_AFTER,
+    FIVE_LOGS,
+    SAMPLE_LOG,
+    WEFEW_ALLIANCE,
+    fleet_owner,
+    ingest_fixture,
+    make_user,
+    offline,
+)
 
 PYROLANC = {"-G-F", "IMBCN", "LPCR", "NEDX", "NINAC", "OCBU"}
 
@@ -114,6 +124,22 @@ class UnownedSampleLogTest(TestCase):
         for ticker in PYROLANC:
             self.assertEqual(len(sides[ticker]), 1, ticker)
             self.assertNotIn(ffew_side, sides[ticker] | {None, 0}, ticker)
+
+    def test_our_side_is_involved_once_the_alliance_is_an_ally(self):
+        """Allies are our side in a search too, also in a fight without anybody who is registered here."""
+
+        def found():
+            return list(self.client.get(reverse("fightlog:index"), {"ours": "on"}).context["page"])
+
+        self.client.force_login(self.user)
+        self.assertEqual(found(), [])
+        FriendlyEntity.objects.create(entity_type="alliance", entity_id=WEFEW_ALLIANCE)
+        mark_stale([self.fight.pk])
+        with offline():
+            rebuild_fight(self.fight.pk)
+        self.assertTrue(self.fight.sides.get(order=0).participants.exists())
+        self.assertFalse(self.fight.participants.filter(is_aa_member=True).exists())
+        self.assertEqual(found(), [self.fight])
 
     def test_title_and_default_perspective_skip_the_empty_friendly_side(self):
         self.assertNotIn("Friendly", self.fight.title)

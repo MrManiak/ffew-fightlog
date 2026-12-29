@@ -28,7 +28,7 @@ from fightlog.services import curation, deletion, ingest, zkb
 from fightlog.services.clustering import homes_before
 from fightlog.services.rebuild import rebuild_fight
 
-from .test_deletion import combat_log
+from .test_deletion import combat_log, watch_log
 from .test_parser import MISS_OUT
 from .utils import (
     ALL_PERMS,
@@ -650,6 +650,21 @@ class ReparseCommandTest(ReparseTestCase):
         Fight.objects.create(title="Other", start_at=wide[0], end_at=wide[1], is_curated=False)
         self.reparse()
         self.assertEqual(log.engagements.get().fight, fight)
+
+    def test_a_watcher_and_who_names_them_stay_in_two_fights_from_before(self):
+        """Up to 0.4.0 the two were not joined when the watcher was first. Only a new log joins such fights."""
+        watched = self.store(watch_log("Pilot 007"), "20261025_195145_90000007.txt")
+        with mock.patch("fightlog.services.clustering._sharing", return_value=[]):
+            other = self.upload(1, ("20:19:", "Pilot 007[FFEW](Rifter)"))
+        fights = [self.fight_of(log) for log in (watched, other)]
+        self.assertNotEqual(*fights)
+        self.reparse()
+        for log in (watched, other, watched):  # in any order
+            ingest.process_log(CombatLog.objects.get(pk=log.pk))
+        self.assertEqual([self.fight_of(log) for log in (watched, other)], fights)
+        # A log that belongs to both does merge them.
+        self.upload(6, ("20:19:", "Pilot 007[FFEW](Rifter)"))
+        self.assertEqual(Fight.objects.get().engagements.count(), 3)
 
     def test_deleted_fights_stay_deleted(self):
         log = self.upload(1, ("20:19:", ENEMY_A), ("21:30:", ENEMY_A))

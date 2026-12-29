@@ -20,6 +20,9 @@ The parser is unchanged, and there are no migrations. Existing fights show the n
 - When two fights with a system set by hand were merged, the one that stayed lost its system to the other's. It keeps it now, as it does its title.
 - The *Clock* column in the list of logs showed the offset from another fight when a log was in several fights with different offsets.
 - The README, the help page and the documents under `docs/` promised things that the plugin doesn't do, and described some others wrongly. They are corrected, except where the plugin itself has a known fault. What was planned and isn't built is listed under *Not built yet* in the [product spec](docs/product-spec.md) and the [technical plan](docs/technical-plan.md). The entry for 0.1.0 below claimed cap transfers on the timeline and hit quality in the tables, which are new in this version.
+- The system of a fight without killmails could be the home of a pilot who was podded and undocked there while the others fought on. Each log now goes by the system it was in when it joined the fight. For the same reason, a wormhole that somebody took after they had left the fight no longer makes the system unknown. Existing fights get the right system the next time they are rebuilt, for example by `python manage.py fightlog_rebuild`.
+- The filter *Our side involved* left out fights in which only allies took part. It finds every fight now with somebody on the friendly side.
+- When somebody who only watched a fight uploaded their log first, a later log that names them made a second fight. It joins the first one now. Like any log that belongs to two fights, it can also merge two that are already there, unless one of them was edited. Fights that came apart this way before are only merged by such a new log. A re-parse leaves them as they are, except where a newer parser reads more from a log than the old one did.
 
 ## [0.4.0] - 2026-12-28
 

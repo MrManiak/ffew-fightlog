@@ -18,7 +18,7 @@ from fightlog.services import curation, deletion, ingest, zkb
 from fightlog.services.fights import can_edit, can_view
 from fightlog.services.rebuild import FightRebuilder, rebuild_fight
 
-from .test_parser import DMG_OUT, HEADER
+from .test_parser import DMG_OUT, HEADER, TACKLE
 from .test_views import ViewTestCase
 from .utils import ALL_PERMS, FIVE_LOGS, fixture_bytes, fixture_filename, fleet_owner, make_user, offline
 
@@ -33,6 +33,14 @@ def combat_log(listener: str, *stretches: tuple[str, str], hits: int = 8) -> byt
         for i in range(hits):
             hit = DMG_OUT.format(n=100 + i, label=label, weapon="425mm AutoCannon II", q="Hits")
             lines.append(f"[ 2026.10.25 {minute}{i:02d} ] (combat) {hit}\n")
+    return "".join(lines).encode("utf-8")
+
+
+def watch_log(listener: str, minute: str = EARLY, tackles: int = 8) -> bytes:
+    """A gamelog of somebody who only watched: Foe tackles Friend, one attempt a second."""
+    line = TACKLE.format(src="Rifter [X] [Foe]", tgt="<u><b>Rifter [Y] [Friend]</b></u>")
+    lines = [HEADER.replace("Pilot Listener", listener)]
+    lines += [f"[ 2026.10.25 {minute}{i:02d} ] (combat) {line}\n" for i in range(tackles)]
     return "".join(lines).encode("utf-8")
 
 
@@ -187,6 +195,14 @@ class LateUploadTest(DeletionTestCase):
         ingest.process_log(log)
         self.assertEqual(Fight.objects.count(), 2)
         self.assertEqual(set(log.engagements.values_list("fight", flat=True)), {fight.pk})
+
+    def test_a_log_that_names_the_watcher_of_a_deleted_fight_joins_it(self):
+        between = "21:30:"
+        watched = self.upload(watch_log("Pilot 007", between), 90000007).engagements.get().fight
+        self.delete(watched)
+        log = self.upload(combat_log("Pilot 013", (between, "Pilot 007[FFEW](Rifter)")), 90000013)
+        self.assertEqual(log.engagements.get().fight, watched)
+        self.assertTrue(Fight.objects.get(pk=watched.pk).is_deleted)
 
     def test_a_visible_fight_wins_over_a_deleted_one(self):
         # A second fight at the same time, against other people: the two only share a later log.

@@ -4,6 +4,7 @@ import gzip
 import time
 from datetime import datetime, timedelta
 from datetime import timezone as dt_timezone
+from types import SimpleNamespace
 from unittest import mock
 
 import requests
@@ -38,8 +39,8 @@ from fightlog.services.analysis import analysis, clear_lru
 from fightlog.services.fights import can_edit, is_kept_when_empty
 from fightlog.services.rebuild import fleet_periods, mark_stale, rebuild_fight, system_from_logs
 
-from .test_deletion import combat_log
-from .test_parser import DMG_IN, DMG_OUT, log_text
+from .test_deletion import combat_log, watch_log
+from .test_parser import DMG_IN, DMG_OUT, HEADER, log_text
 from .utils import (
     FIVE_LOGS,
     SAMPLE_LOG,
@@ -231,6 +232,8 @@ class UploadAgainTest(TestCase):
 
 
 class ClusteringTest(TestCase):
+    WATCHER = "Pilot 007[FFEW](Rifter)"
+
     def setUp(self):
         self.user = fleet_owner()
         # Analyses are cached by the fight's number and version, which other tests use again.
@@ -302,6 +305,50 @@ class ClusteringTest(TestCase):
         merged.refresh_from_db()
         self.assertEqual(merged.end_at, first.end_at)
 
+    def test_a_log_that_names_somebody_who_only_watched_joins_them(self):
+        """Whichever of the two is uploaded first."""
+        watched = watch_log("Pilot 007"), "20261025_195145_90000007.txt"
+        names_them = combat_log("Pilot 001", ("20:19:", self.WATCHER)), "20261025_195145_90000001.txt"
+        for uploads in ((watched, names_them), (names_them, watched)):
+            with self.subTest(first=uploads[0][1]):
+                CombatLog.objects.all().delete()
+                Fight.objects.all().delete()
+                for upload in uploads:
+                    self.upload(*upload)
+                self.assertNotIn("p:Pilot 007", Engagement.objects.get(log__listener_name="Pilot 007").actor_keys)
+                self.assertEqual(Fight.objects.get().engagements.count(), 2)
+
+    def test_a_log_that_names_nobody_of_a_watched_fight_stays_apart(self):
+        self.upload(watch_log("Pilot 007"), "20261025_195145_90000007.txt")
+        self.upload(combat_log("Pilot 001", ("20:19:", "C[Z](Rifter)")), "20261025_195145_90000001.txt")
+        self.assertEqual(Fight.objects.count(), 2)
+
+    def test_a_log_that_names_the_watcher_of_another_fight_links_the_two(self):
+        """Unless one of them was edited: that one gets the log then, and nothing is merged."""
+        for edited in (None, "watched", "other"):
+            with self.subTest(edited=edited):
+                CombatLog.objects.all().delete()
+                Fight.objects.all().delete()
+                logs = {
+                    "watched": self.upload(watch_log("Pilot 007"), "20261025_195145_90000007.txt"),
+                    "other": self.upload(
+                        combat_log("Pilot 006", ("20:19:", "C[Z](Rifter)")), "20261025_195145_90000006.txt"
+                    ),
+                }
+                fights = {name: log.engagements.get().fight for name, log in logs.items()}
+                self.assertEqual(Fight.objects.count(), 2)
+                if edited:
+                    curation.set_notes(fights[edited], "Ours", self.user)
+                link = combat_log("Pilot 001", ("20:19:", self.WATCHER), ("20:20:", "C[Z](Rifter)"))
+                fight = self.upload(link, "20261025_195145_90000001.txt").engagements.get().fight
+                if edited:
+                    self.assertEqual(fight, fights[edited])
+                    self.assertEqual(Fight.objects.count(), 2)
+                    self.assertEqual({name: log.engagements.get().fight for name, log in logs.items()}, fights)
+                else:
+                    self.assertEqual(Fight.objects.get(), fight)
+                    self.assertEqual(fight.engagements.count(), 3)
+
     def test_observer_logs_join_by_time(self):
         self.upload(pvp_log("Pilot 001"), "20261025_201900_90000001.txt")
         observer = fixture_bytes(FIVE_LOGS[4])
@@ -326,16 +373,94 @@ class RebuildHelpersTest(TestCase):
         self.assertEqual(fleet_periods([], None), [])
 
     def test_system_from_logs(self):
-        class L:
-            def __init__(self, context):
-                self.context = context
+        def log(pk, *lines):
+            """``lines``: (time, system), or (time, "hint") for one that only shows up in w-space."""
+            kinds = {"hint": {"kind": "wspace_hint"}}
+            context = [{"t": t, **kinds.get(what, {"kind": "system", "system": what})} for t, what in lines]
+            return SimpleNamespace(pk=pk, context=context)
 
-        k_space = L([{"t": 100, "kind": "system", "system": "Jita"}])
-        self.assertEqual(system_from_logs([k_space], 200, 300), ("Jita", False))
-        stale = L([{"t": 100, "kind": "system", "system": "Nema"}, {"t": 150, "kind": "wspace_hint"}])
-        self.assertEqual(system_from_logs([stale], 200, 300), (None, True))
-        after = L([{"t": 400, "kind": "system", "system": "Nema"}])
-        self.assertEqual(system_from_logs([after], 200, 300), (None, False))
+        def at(epoch):
+            return datetime.fromtimestamp(epoch, tz=dt_timezone.utc)
+
+        def system(*stretches):
+            return system_from_logs(
+                SimpleNamespace(log=log, log_id=log.pk, start_at=at(start), end_at=at(end))
+                for log, start, end in stretches
+            )
+
+        for context, expected in (
+            ([(10000, "Jita")], ("Jita", False)),
+            ([(20000, "Jita")], ("Jita", False)),  # the first shot came in the same second
+            ([(10000, "Nema"), (15000, "Jita")], ("Jita", False)),
+            ([(10000, "Jita"), (20050, "Nema")], ("Jita", False)),
+            ([(20050, "Nema")], (None, False)),
+            ([(40000, "Nema")], (None, False)),
+            ([(10000, "Nema"), (15000, "hint")], (None, True)),
+            ([(10000, "Nema"), (20050, "hint")], (None, True)),
+            ([(10000, "Nema"), (15000, "hint"), (20050, "Jita")], (None, True)),
+            ([(10000, "Nema"), (15000, "hint"), (16000, "Jita")], ("Jita", False)),
+            ([(10000, "Jita"), (20101, "hint")], ("Jita", False)),
+            ([(18000, "hint")], (None, True)),
+            ([(16000, "hint")], (None, False)),  # over an hour earlier, and nothing known since
+        ):
+            with self.subTest(context):
+                self.assertEqual(system((log(1, *context), 20000, 20100)), expected)
+        # Each stretch of a log goes by the time it started. However many it has, a log counts once for a system.
+        back = log(1, (10000, "Jita"), (20200, "Nema"), (20400, "Jita"))
+        self.assertEqual(system((back, 20000, 20100), (back, 20500, 20600)), ("Jita", False))
+        moved = log(1, (10000, "Nema"))
+        others = [(log(pk, (10000, "Jita")), 20000, 20100) for pk in (2, 3)]
+        stretches = [(moved, start, start + 100) for start in (20000, 21000, 22000)]
+        self.assertEqual(system(*stretches, *others), ("Jita", False))
+
+
+class SystemFromLogsTest(TestCase):
+    """The system of a fight without killmails, where one pilot was podded and the others fought on."""
+
+    JUMPED_IN = ("20:10:00", "None", "Jumping from Perimeter to Jita")
+    AT_HOME = ("20:20:00", "None", "Undocking from Nema X - Moon 6 - Hedion University to Nema solar system.")
+    IN_WSPACE = ("20:20:30", "notify", "Local spatial phenomena may cause strange effects on your ship systems.")
+    ENEMY = "A[X](Rifter)"
+
+    def setUp(self):
+        self.user = fleet_owner()
+
+    def upload(self, number: int, minutes, *lines):
+        """A log of Pilot 00x with hits in each of the ``minutes``, and other ``lines``: (time, type, text)."""
+        name = f"Pilot 00{number}"
+        text = combat_log(name, *((minute, self.ENEMY) for minute in minutes)).decode()
+        header = HEADER.replace("Pilot Listener", name)
+        body = text.removeprefix(header).splitlines(keepends=True)
+        body += [f"[ 2026.10.25 {clock} ] ({kind}) {message}\n" for clock, kind, message in lines]
+        data = (header + "".join(sorted(body))).encode("utf-8")
+        log = ingest.accept_upload(self.user, f"20261025_195145_9000000{number}.txt", data).log
+        ingest.process_log(log)
+        return log
+
+    def rebuilt(self) -> Fight:
+        with offline():
+            return rebuild_fight(Fight.objects.get().pk)
+
+    def test_who_went_home_does_not_take_the_fight_along(self):
+        self.upload(1, ["20:19:"], self.JUMPED_IN, self.AT_HOME)
+        self.upload(6, ["20:19:", "20:20:", "20:21:"])
+        fight = self.rebuilt()
+        self.assertEqual((fight.system.name, fight.system_source), ("Jita", Fight.SystemSource.LOG))
+        self.assertIn("Jita", fight.title)
+
+    def test_who_left_for_a_wormhole_does_not_take_the_fight_along(self):
+        self.upload(1, ["20:19:"], self.JUMPED_IN, self.AT_HOME, self.IN_WSPACE)
+        self.upload(6, ["20:19:", "20:20:", "20:21:"])
+        fight = self.rebuilt()
+        self.assertEqual((fight.system.name, fight.system_source), ("Jita", Fight.SystemSource.LOG))
+
+    def test_an_excluded_log_has_no_say(self):
+        log = self.upload(1, ["20:19:"], self.JUMPED_IN)
+        self.upload(6, ["20:19:", "20:20:"])
+        self.assertEqual(self.rebuilt().system.name, "Jita")
+        curation.set_excluded(Fight.objects.get(), log, True, "", self.user)
+        fight = self.rebuilt()
+        self.assertEqual((fight.system, fight.system_source), (None, Fight.SystemSource.NONE))
 
 
 class CurationTest(TestCase):

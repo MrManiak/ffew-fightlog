@@ -75,7 +75,8 @@ def _search(form: FightSearchForm, show_deleted: bool = False):
         pilots = participants.filter(kind=Participant.Kind.PILOT).values("fight").annotate(n=Count("pk"))
         fights = fights.alias(n_pilots=Subquery(pilots.values("n"))).filter(n_pilots__gte=data["min_pilots"])
     if data["ours"]:
-        fights = fights.filter(Exists(participants.filter(is_aa_member=True)))
+        # Allies are on the friendly side. A member counts on whatever side a curator put them.
+        fights = fights.filter(Exists(participants.filter(Q(side__is_friendly=True) | Q(is_aa_member=True))))
     return fights
 
 

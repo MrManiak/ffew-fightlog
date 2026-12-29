@@ -269,15 +269,19 @@ class FightSearchTest(TestCase):
         cls.tags = [Tag.objects.create(name=name) for name in ("home", "lost")]
 
     def add_fight(self, pilots=(), uploaders=(), tags=(), **fields):
-        """``pilots``: a dict of fields for each participant, with ``flew`` for the ships."""
+        """``pilots``: a dict of fields for each participant, with ``flew`` for the ships and ``on`` for the side."""
         start = fields.pop("start_at", self.START)
         fight = Fight.objects.create(**{"title": "Brawl", "start_at": start, "end_at": start, **fields})
         fight.tags.set(tags)
-        Side.objects.bulk_create(Side(fight=fight, name=name) for name in ("We", "They"))
+        sides = {
+            name: Side.objects.create(fight=fight, name=name, order=order, is_friendly=not order)
+            for order, name in enumerate(("We", "They"))
+        }
         for n, pilot in enumerate(pilots):
             pilot = {"name": f"Pilot {n}", **pilot}
             ships = pilot.pop("flew", ())
-            participant = Participant.objects.create(fight=fight, key=f"p:{n}", **pilot)
+            side = sides.get(pilot.pop("on", None))
+            participant = Participant.objects.create(fight=fight, key=f"p:{n}", side=side, **pilot)
             ParticipantShip.objects.bulk_create(ParticipantShip(participant=participant, type_name=s) for s in ships)
         for user in uploaders:
             log = CombatLog.objects.create(listener_name="x", sha256=f"{fight.pk} {user}", raw_gz=b"")
@@ -311,7 +315,8 @@ class FightSearchTest(TestCase):
                         "kind": rng.choice(
                             [Participant.Kind.PILOT, Participant.Kind.PILOT, Participant.Kind.SHIP_ONLY]
                         ),
-                        "is_aa_member": rng.random() < 0.3,
+                        "is_aa_member": rng.random() < 0.15,
+                        "on": rng.choice(["We", "They", "They", "They", None]),
                         "flew": rng.sample(["Loki", "Sabre", "Capsule"], rng.randrange(3)),
                     }
                     for _ in range(rng.randrange(6))
@@ -350,7 +355,10 @@ class FightSearchTest(TestCase):
                 [0, 1, 3],
                 lambda fight, value: [p["kind"] for p in fight["pilots"]].count("pilot") >= value,
             ),
-            "ours": ([True], lambda fight, value: any(p["is_aa_member"] for p in fight["pilots"])),
+            "ours": (
+                [True],
+                lambda fight, value: any(p["is_aa_member"] or p["on"] == "We" for p in fight["pilots"]),
+            ),
         }
         found = 0
         for number in range(len(filters) + 1):
@@ -365,6 +373,19 @@ class FightSearchTest(TestCase):
                 with self.subTest(query):
                     self.assertEqual(self.search(**query), expected)
         self.assertGreater(found, 200)
+
+    def test_our_side_is_everyone_on_the_friendly_side_and_every_member(self):
+        fights = [
+            self.add_fight(pilots).pk
+            for pilots in (
+                [{"on": "We"}, {"on": "They"}],  # allies without anybody who is registered here
+                [{"on": "They", "is_aa_member": True}],  # a curator moved him there
+                [{"on": "They"}, {}],
+                [],
+            )
+        ]
+        self.assertEqual(self.search(ours=True), fights[:2])
+        self.assertEqual(self.search(), fights)
 
     def test_minimum_size_counts_every_pilot_of_the_fight(self):
         """Not only those that another filter looks for."""
