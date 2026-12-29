@@ -4,7 +4,9 @@ All notable changes to this project are documented here. The format follows [Kee
 
 Entries say when the **parser** changed. After upgrading to such a version, run `python manage.py fightlog_reparse` (see [install.md](docs/install.md#upgrading)).
 
-## [Unreleased]
+## [0.4.0] - 2026-12-28
+
+Excluding a log counts only in the fight where you do it, uploads and edits get lost less often, searches are much faster, and many figures on the fight page are more accurate. The type catalog is unchanged: SDE build 3857798 is still the newest.
 
 The parser changed (version 3). After upgrading, run `python manage.py fightlog_reparse`, which also rebuilds the fights. This version has three database migrations. On Docker, run them before you start the new version, in the order given in [install.md](docs/install.md#upgrading).
 
@@ -218,6 +220,7 @@ Every release:
 4. Bump `__version__` in `fightlog/__init__.py` and date the section above. Like every change, this reaches `master` through a pull request whose `ci-passed` check is green; `master` takes no direct pushes.
 5. Tag `vX.Y.Z` on `master`. CI publishes the tag to PyPI through trusted publishing.
 
+[0.4.0]: https://github.com/MrManiak/ffew-fightlog/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/MrManiak/ffew-fightlog/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/MrManiak/ffew-fightlog/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/MrManiak/ffew-fightlog/releases/tag/v0.1.0
