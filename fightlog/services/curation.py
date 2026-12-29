@@ -138,7 +138,8 @@ def merge_fights(fights: list[Fight], user=None) -> Fight:
                     f"— merged from fight #{other.pk} —\n{other.notes}"
                 )
             survivor.tags.add(*other.tags.all())
-            if other.system_id and (not survivor.system_id or other.system_source == "manual"):
+            by_hand = (survivor.system_source == "manual", other.system_source == "manual")
+            if other.system_id and (not survivor.system_id or by_hand == (False, True)):
                 survivor.system_id, survivor.system_source = other.system_id, other.system_source
             survivor.start_at = min(survivor.start_at, other.start_at)
             survivor.end_at = max(survivor.end_at, other.end_at)

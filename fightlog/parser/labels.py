@@ -1,8 +1,9 @@
 """Actor labels in combat lines.
 
-Damage and miss lines always use ``Pilot[CORP](Ship)`` whatever the client's
-settings. Every other line uses the listener's *overview ship label*, whose
-fields, order and brackets are configurable per EVE account. The usual layouts:
+Damage lines always use ``Pilot[CORP](Ship)`` whatever the client's settings,
+and miss lines have only the bare name. Every other line uses the listener's
+*overview ship label*, whose fields, order and brackets are configurable per
+EVE account. The usual layouts:
 
     Loki                                         ship type only
     Ikitursa [Pilot Alfa]                        ship [pilot]

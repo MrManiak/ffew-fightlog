@@ -17,6 +17,7 @@ from fightlog import app_settings
 from fightlog.analysis.sides import guess_sides
 from fightlog.models import (
     Alliance,
+    AttributionOverride,
     CombatLog,
     CombatLogUpload,
     Corporation,
@@ -463,6 +464,73 @@ class CurationTest(TestCase):
         self.assertEqual(survivor.discord_posts.count(), 1)
         self.assertTrue(survivor.tags.filter(name="kept").exists())
         self.assertTrue(FightRedirect.objects.filter(old_id=self.fight.pk, fight=survivor).exists())
+
+    def with_everything(self, fight: Fight, word: str, system: str) -> Fight:
+        """Give the fight one of all that a merge has to take over, each recognizable by the word."""
+        curation.rename(fight, f"{word} title", self.user)
+        curation.set_notes(fight, f"{word} notes", self.user)
+        curation.set_tags(fight, [f"{word} tag"], self.user)
+        self.assertTrue(curation.set_system(fight, system, self.user))
+        webhook = DiscordWebhook.objects.create(name=word, url=f"https://discord.invalid/{word}")
+        DiscordPost.objects.create(fight=fight, webhook=webhook, user=self.user)
+        side = fight.sides.get_or_create(order=0, defaults={"name": "Us", "is_friendly": True})[0]
+        log = CombatLog.objects.get()
+        for name in ("Both", word):
+            SideOverride.objects.create(fight=fight, participant_key=f"p:{name}", side=side if word == "gone" else None)
+            AttributionOverride.objects.create(
+                fight=fight, log=log, polarity="friendly_act", raw_label=name, participant_key=f"p:{word}"
+            )
+        fight.refresh_from_db()
+        return fight
+
+    def merge_into_this(self, other: Fight) -> Fight:
+        other_pk = other.pk
+        survivor = curation.merge_fights([self.fight, other], self.user)
+        self.assertEqual(survivor.pk, self.fight.pk)  # both are curated, and this one has the log
+        self.assertFalse(Fight.objects.filter(pk=other_pk).exists())
+        survivor.refresh_from_db()
+        return survivor
+
+    def test_a_merge_takes_over_all_that_the_other_fight_had(self):
+        curation.set_tags(self.fight, ["kept tag"], self.user)
+        curation.set_system(self.fight, "Amarr", self.user)
+        Fight.objects.filter(pk=self.fight.pk).update(system_source="log")  # not set by hand: the other one wins
+        times = {"start_at": self.fight.start_at, "end_at": self.fight.end_at}
+        other = self.with_everything(Fight.objects.create(title="Fight", **times), "gone", "Jita")
+        FightRedirect.objects.create(old_id=999999, fight=other)  # from a merge before this one
+        other_pk, changes = other.pk, set(other.changes.values_list("pk", flat=True))
+        self.assertGreaterEqual(len(changes), 4)
+
+        survivor = self.merge_into_this(other)
+        self.assertEqual((survivor.title, survivor.title_is_manual), ("gone title", True))
+        self.assertIn("gone notes", survivor.notes)
+        self.assertEqual(set(survivor.tags.values_list("name", flat=True)), {"kept tag", "gone tag"})
+        self.assertEqual((survivor.system.name, survivor.system_source), ("Jita", "manual"))
+        self.assertEqual(survivor.discord_posts.get().webhook.name, "gone")
+        self.assertLessEqual(changes, set(survivor.changes.values_list("pk", flat=True)))
+        self.assertEqual(set(survivor.redirects.values_list("old_id", flat=True)), {999999, other_pk})
+        overrides = survivor.side_overrides.values_list("participant_key", "side__fight", "side__order")
+        self.assertEqual(set(overrides), {("p:Both", survivor.pk, 0), ("p:gone", survivor.pk, 0)})
+        attributions = survivor.attribution_overrides.values_list("raw_label", "participant_key")
+        self.assertEqual(set(attributions), {("Both", "p:gone"), ("gone", "p:gone")})
+
+    def test_a_merge_keeps_what_the_surviving_fight_had(self):
+        self.with_everything(self.fight, "kept", "Amarr")
+        times = {"start_at": self.fight.start_at, "end_at": self.fight.end_at}
+        other = self.with_everything(Fight.objects.create(title="Fight", **times), "gone", "Jita")
+
+        survivor = self.merge_into_this(other)
+        self.assertEqual((survivor.title, survivor.title_is_manual), ("kept title", True))
+        self.assertEqual((survivor.system.name, survivor.system_source), ("Amarr", "manual"))
+        self.assertTrue(survivor.notes.startswith("kept notes"))
+        self.assertIn("gone notes", survivor.notes)
+        self.assertEqual(set(survivor.tags.values_list("name", flat=True)), {"kept tag", "gone tag"})
+        self.assertEqual(survivor.discord_posts.count(), 2)
+        # Where both say something about the same pilot or ship, this fight's word counts.
+        overrides = survivor.side_overrides.values_list("participant_key", "side__order")
+        self.assertEqual(set(overrides), {("p:Both", None), ("p:kept", None), ("p:gone", 0)})
+        attributions = survivor.attribution_overrides.values_list("raw_label", "participant_key")
+        self.assertEqual(set(attributions), {("Both", "p:kept"), ("kept", "p:kept"), ("gone", "p:gone")})
 
     def test_move_engagement(self):
         target = Fight.objects.create(title="T", start_at=self.fight.start_at, end_at=self.fight.end_at)

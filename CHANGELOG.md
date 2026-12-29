@@ -4,6 +4,23 @@ All notable changes to this project are documented here. The format follows [Kee
 
 Entries say when the **parser** changed. After upgrading to such a version, run `python manage.py fightlog_reparse` (see [install.md](docs/install.md#upgrading)).
 
+## [Unreleased]
+
+The parser is unchanged, and there are no migrations. Existing fights show the new figures without a rebuild.
+
+### Added
+
+- **How well shots hit.** Point at a *Hit %* in the pilot tables to see the hits, the misses, and how many of the hits were *Wrecks*, *Smashes* and so on down to *Grazes*. The pilot pop-up has the same for all weapons together, and a *Hit %* for each weapon.
+- **Cap transfers on the timeline.** *Cap out* and *Cap in* have a line each. The pilot tables have a *Cap in* column beside *Cap out*.
+- **Totals.** Each side's table ends with a row that adds up its pilots.
+- **Logs on the fight page.** The list says from when to when each log saw the fight, by the clock of the chart. Curators can also delete a log there, for everyone and from every fight it is in. Until now they had to use the Django admin for other people's logs.
+
+### Fixed
+
+- When two fights with a system set by hand were merged, the one that stayed lost its system to the other's. It keeps it now, as it does its title.
+- The *Clock* column in the list of logs showed the offset from another fight when a log was in several fights with different offsets.
+- The README, the help page and the documents under `docs/` promised things that the plugin doesn't do, and described some others wrongly. They are corrected, except where the plugin itself has a known fault. What was planned and isn't built is listed under *Not built yet* in the [product spec](docs/product-spec.md) and the [technical plan](docs/technical-plan.md). The entry for 0.1.0 below claimed cap transfers on the timeline and hit quality in the tables, which are new in this version.
+
 ## [0.4.0] - 2026-12-28
 
 Excluding a log counts only in the fight where you do it, uploads and edits get lost less often, searches are much faster, and many figures on the fight page are more accurate. The type catalog is unchanged: SDE build 3857798 is still the newest.
@@ -93,7 +110,7 @@ What to expect after the re-parse:
 
 - Numbers of existing fights can change, because most of the fixes below take effect when a fight is rebuilt.
 - Each fight is checked on zKillboard once more. Fights that ended over a day ago are checked one at a time, the latest first, and after each one all other background tasks go first. The requests are spaced by `FIGHTLOG_ZKB_REQUEST_DELAY_MS`, so allow about 15 seconds per fight, or more than an hour for 300 fights.
-- Moving one pilot to another side used to move their whole alliance or corporation. Where it did, the group stays on that side and is now shown as moved. A curator can undo that for the whole group.
+- Moving one pilot to another side used to move their whole alliance or corporation. Where it did, the group stays on that side and is now shown as moved. Anyone who can edit the fight can undo that for the whole group.
 
 ### Added
 
@@ -185,9 +202,9 @@ First release. Parser version 1, type catalog from SDE build 3646012.
   - Groups the guesser isn't sure about go to Unknown, with a "likely friendly" hint for smartbomb-only contact.
   - Fights with none of ours are still split into sides.
 - **Fight page:**
-  - A timeline with damage, reps, cap, neuts, nos, jams and tackle in and out, from any side, pilot or log.
-  - Per-side tables with hit % and hit quality.
-  - A targets table, and a pilot drill-down with the raw events behind every number.
+  - A timeline with damage, reps, neuts, nos, jams and tackle in and out, from any side, pilot or log.
+  - Per-side tables with hit %.
+  - A targets table, and a pilot drill-down with the pilot's first 300 raw events.
   - Per-viewer log filtering.
 - **zKillboard:**
   - Killmails are linked to fights through character, corp and alliance queries.

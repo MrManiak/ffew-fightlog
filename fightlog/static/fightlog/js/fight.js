@@ -15,6 +15,8 @@
         ["rep_in", "Reps in", "#6a1b9a", "#8e61fc"],
         ["neut_out", "Neut/nos out (GJ)", "#ef6c00", "#fb8b00"],
         ["neut_in", "Neut/nos in (GJ)", "#795548", "#99795e"],
+        ["cap_out", "Cap out (GJ)", "#5c6bc0", "#a8b8ff"],
+        ["cap_in", "Cap in (GJ)", "#26418f", "#5c7cfa"],
         ["jam_out", "Jams out", "#00838f", "#54f1fa"],
         ["jam_in", "Jams in", "#ad1457", "#f537a4"],
         ["tackle_out", "Tackle out", "#969522", "#dcfe33"],
@@ -424,6 +426,7 @@
             pointRadius: 0,
             pointHitRadius: 6,
             borderWidth: 1.5,
+            borderDash: key.startsWith("cap_") ? [6, 3] : [], // reps are blue too
         }));
         deaths.list = visibleDeaths(result);
         deaths.hovered = null;
@@ -496,18 +499,39 @@
         box.innerHTML = html;
     }
 
-    function stateBadge(r, field) {
-        const s = (r.states && (r.states[field] || r.states.default)) || "";
-        if (s === "na") {
-            return '<span class="text-body-secondary" title="Doesn\'t apply">n/a</span>';
+    const NOT_APPLICABLE = '<span class="text-body-secondary" title="Doesn\'t apply">n/a</span>';
+
+    // The words of the game's log for how well a shot hit, the best first, with their place in a row's "quality".
+    const QUALITIES = [[6, "Wrecks"], [5, "Smashes"], [4, "Penetrates"], [3, "Hits"], [2, "Glances Off"], [1, "Grazes"]];
+    const qualityText = (r) => QUALITIES.filter(([i]) => r.quality[i]).map(([i, word]) => `${word} ${fmt(r.quality[i])}`).join(" · ");
+
+    // The share of shots that hit, for a pilot, a weapon or a total. Missiles and smartbombs never miss: they have none.
+    function hitCell(r) {
+        const shots = r.hits + r.misses;
+        if (!shots) {
+            return `<td class="text-end" data-order="-1">${NOT_APPLICABLE}</td>`;
         }
-        return "";
+        const pct = Math.round((1000 * r.hits) / shots) / 10;
+        const quality = qualityText(r);
+        const title = `${fmt(r.hits)} hits, ${fmt(r.misses)} misses${quality ? `. ${quality}` : ""}`;
+        return `<td class="text-end" data-order="${pct}" title="${title}">${pct}%</td>`;
+    }
+
+    // Rows added up: the fields given, and the hits by quality.
+    function sumRows(rows, fields) {
+        const total = Object.fromEntries(fields.map((field) => [field, rows.reduce((sum, r) => sum + r[field], 0)]));
+        total.quality = Array.from({ length: 7 }, (_, i) => rows.reduce((sum, r) => sum + r.quality[i], 0));
+        return total;
     }
 
     function cellClass(r) {
         const s = r.states ? r.states.default : "";
         return s === "partial" ? "fl-partial" : s === "unattributed" ? "fl-unattributed" : "";
     }
+
+    // What the pilot tables add up in their last row.
+    const SUMMED = ["damage", "ff", "reps", "cap", "neut", "nos", "jam", "tackle"].flatMap((name) => [`${name}_out`, `${name}_in`]);
+    SUMMED.push("missile_out", "hits", "misses");
 
     function renderTables(result) {
         const container = el("side-tables");
@@ -525,10 +549,17 @@
         const missilesHead = missiles
             ? '<th class="text-end" title="Damage to missiles in flight. Never part of Dmg out.">Dmg to missiles</th>'
             : "";
+        const number = (n) => `<td class="text-end" data-order="${n}">${fmt(n)}</td>`;
+        const numberCells = (r) =>
+            [r.damage_out, r.damage_in, r.ff_out, r.ff_in, ...(missiles ? [r.missile_out] : [])].map(number).join("") +
+            hitCell(r) +
+            [r.reps_out, r.reps_in, r.cap_out, r.cap_in, r.neut_out + r.nos_out, r.neut_in + r.nos_in].map(number).join("") +
+            `<td class="text-end">${r.jam_out}/${r.jam_in}</td><td class="text-end">${r.tackle_out}/${r.tackle_in}</td>`;
+        const reps = (byType) => byType.shield + byType.armor + byType.hull;
         let html = "";
         order.forEach((key) => {
-            const rows = groups.get(key);
-            if (!rows || !rows.length) {
+            const rows = (groups.get(key) || []).map((r) => ({ ...r, reps_out: reps(r.rep_out), reps_in: reps(r.rep_in) }));
+            if (!rows.length) {
                 return;
             }
             const name = key === "unknown" ? "Unknown" : sideName(Number(key));
@@ -538,32 +569,22 @@
                 <th>Pilot</th><th>Ships</th><th>Corp</th><th class="text-end">Dmg out</th><th class="text-end">Dmg in</th>
                 <th class="text-end" title="Friendly fire: hits on the pilot's own side. Never part of Dmg out.">FF out</th>
                 <th class="text-end" title="Friendly fire: hits by the pilot's own side. Never part of Dmg in.">FF in</th>
-                ${missilesHead}<th class="text-end">Hit %</th><th class="text-end">Reps out</th><th class="text-end">Reps in</th><th class="text-end">Cap out</th>
+                ${missilesHead}<th class="text-end" title="Shots that hit. Point at a number to see how well.">Hit %</th>
+                <th class="text-end">Reps out</th><th class="text-end">Reps in</th><th class="text-end">Cap out</th><th class="text-end">Cap in</th>
                 <th class="text-end">Neut out</th><th class="text-end">Neut in</th><th class="text-end">Jams out/in</th><th class="text-end">Tackle out/in</th><th>Log</th>
                 </tr></thead><tbody>`;
             rows.forEach((r) => {
-                const repsOut = r.rep_out.shield + r.rep_out.armor + r.rep_out.hull;
-                const repsIn = r.rep_in.shield + r.rep_in.armor + r.rep_in.hull;
                 const hint = r.hint === "aoe_mutual_only" ? ' <span class="badge text-bg-info" title="Only smartbomb contact with us, both ways">likely friendly</span>' : "";
                 html += `<tr class="${cellClass(r)}">
                     <td><a href="#" class="fl-pilot" data-key="${esc(r.key)}">${esc(r.name)}</a>${hint}</td>
                     <td class="small">${esc(r.ships)}</td><td class="small">${esc(r.alliance || r.corp)}</td>
-                    <td class="text-end" data-order="${r.damage_out}">${fmt(r.damage_out)}</td>
-                    <td class="text-end" data-order="${r.damage_in}">${fmt(r.damage_in)}</td>
-                    <td class="text-end" data-order="${r.ff_out}">${fmt(r.ff_out)}</td>
-                    <td class="text-end" data-order="${r.ff_in}">${fmt(r.ff_in)}</td>
-                    ${missiles ? `<td class="text-end" data-order="${r.missile_out}">${fmt(r.missile_out)}</td>` : ""}
-                    <td class="text-end" data-order="${r.hit_pct ?? -1}">${r.hit_pct === null ? stateBadge(r, "hit_pct") : r.hit_pct + "%"}</td>
-                    <td class="text-end" data-order="${repsOut}">${fmt(repsOut)}</td>
-                    <td class="text-end" data-order="${repsIn}">${fmt(repsIn)}</td>
-                    <td class="text-end" data-order="${r.cap_out}">${fmt(r.cap_out)}</td>
-                    <td class="text-end" data-order="${r.neut_out + r.nos_out}">${fmt(r.neut_out + r.nos_out)}</td>
-                    <td class="text-end" data-order="${r.neut_in + r.nos_in}">${fmt(r.neut_in + r.nos_in)}</td>
-                    <td class="text-end">${r.jam_out}/${r.jam_in}</td>
-                    <td class="text-end">${r.tackle_out}/${r.tackle_in}</td>
+                    ${numberCells(r)}
                     <td>${r.has_log ? '<i class="fas fa-check text-success" title="Uploaded a log"></i>' : ""}</td></tr>`;
             });
-            html += "</tbody></table></div></div>";
+            // A sum with a partial row in it is partial itself.
+            const partial = rows.some((r) => cellClass(r)) ? " fl-partial" : "";
+            html += `</tbody><tfoot><tr class="fw-semibold${partial}"><td>Total</td><td></td><td></td>${numberCells(sumRows(rows, SUMMED))}<td></td></tr></tfoot>`;
+            html += "</table></div></div>";
         });
         container.innerHTML = html || '<div class="alert alert-info">No pilots in the selected logs.</div>';
         if (window.DataTable) {
@@ -694,17 +715,21 @@
 
     function weaponsTable(weapons) {
         const extras = LEFT_OUT.filter(([field]) => weapons.some((w) => w[field]));
-        const total = (field) => weapons.reduce((sum, w) => sum + (w[field] || 0), 0);
-        const cells = (value) =>
-            `<td class="text-end">${fmt(value("damage"))}</td><td class="text-end">${value("hits")}</td><td class="text-end">${value("misses")}</td>` +
-            extras.map(([field]) => `<td class="text-end text-body-secondary">${fmt(value(field))}</td>`).join("");
+        const total = sumRows(weapons, ["damage", "hits", "misses", ...LEFT_OUT.map(([field]) => field)]);
+        const cells = (w) =>
+            `<td class="text-end">${fmt(w.damage)}</td><td class="text-end">${w.hits}</td><td class="text-end">${w.misses}</td>${hitCell(w)}` +
+            extras.map(([field]) => `<td class="text-end text-body-secondary">${fmt(w[field])}</td>`).join("");
         let html = `<h6>Weapons</h6><table class="table table-sm" id="weapons-table"><thead><tr><th>Weapon</th>
-            <th class="text-end" title="Hits on other sides: the table's Dmg out">Damage</th><th class="text-end">Hits</th><th class="text-end">Misses</th>`;
+            <th class="text-end" title="Hits on other sides: the table's Dmg out">Damage</th><th class="text-end">Hits</th><th class="text-end">Misses</th><th class="text-end">Hit %</th>`;
         html += extras.map(([, label, title]) => `<th class="text-end" title="${esc(title)}">${label}</th>`).join("") + "</tr></thead><tbody>";
         weapons.forEach((w) => {
-            html += `<tr><td>${esc(w.name)}</td>${cells((field) => w[field] || 0)}</tr>`;
+            html += `<tr><td>${esc(w.name)}</td>${cells(w)}</tr>`;
         });
         html += `</tbody><tfoot><tr class="fw-semibold"><td>Total</td>${cells(total)}</tr></tfoot></table>`;
+        const quality = qualityText(total);
+        if (quality) {
+            html += `<p class="small mb-2" id="hit-quality">Hits by quality: ${quality}</p>`;
+        }
         if (extras.length) {
             html += '<p class="small text-body-secondary">Damage counts hits on other sides, as in the pilot table. The grey columns are left out of it.</p>';
         }

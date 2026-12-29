@@ -6,8 +6,8 @@ An [Alliance Auth](https://gitlab.com/allianceauth/allianceauth) plugin for post
 - **Sides, guessed.** Who shot, repped, neuted or tackled whom, fleet membership and zKillboard killmails. Anything uncertain goes to Unknown.
 - **Timeline.** Damage, reps, cap, neuts, jams and tackle in and out, from any side, pilot or log. Click a point to see the raw events behind it.
 - **Tables.** Per pilot: damage dealt and taken, hit % and hit quality, reps, neuts, jams, points. A targets table shows how long each primary lasted and what logi did about it.
-- **Per-log filtering.** Toggle a bad log off for yourself, or exclude it for everyone as a curator.
-- **zKillboard and Discord.** Losses, ISK and the system come from zKillboard. Fights are posted to Discord only when someone with the permission clicks the button.
+- **Per-log filtering.** Toggle a bad log off for yourself, or exclude it for everyone if you uploaded a log of that fight or are a curator.
+- **zKillboard and Discord.** Losses and ISK come from zKillboard, and so does the system when there is a killmail. Fights are posted to Discord only when someone with the permission clicks the button.
 
 ## Install
 
