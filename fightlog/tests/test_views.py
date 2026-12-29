@@ -625,7 +625,7 @@ class UploadApiTest(ViewTestCase):
 
         def upload():
             file = SimpleUploadedFile(fixture_filename(FIVE_LOGS[2]), fixture_bytes(FIVE_LOGS[2]))
-            with self.captureOnCommitCallbacks(execute=True), offline():
+            with offline(), self.captureOnCommitCallbacks(execute=True):
                 sent = self.client.post(reverse("fightlog:api_upload"), {"file": file}).json()
             return sent, self.client.get(reverse("fightlog:api_log", args=[sent["log_id"]])).json()
 

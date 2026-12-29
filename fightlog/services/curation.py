@@ -17,6 +17,7 @@ from fightlog.models import (
     AttributionOverride,
     CombatLog,
     DiscordPost,
+    DiscordWebhook,
     Engagement,
     Fight,
     FightChange,
@@ -262,21 +263,29 @@ def move_engagement(engagement: Engagement, target: Fight, user) -> None:
 
 
 def rename(fight: Fight, title: str, user) -> None:
-    fight.title, fight.title_is_manual = title[:200], True
-    fight.save(update_fields=["title", "title_is_manual"])
-    record_change(fight, user, FightChange.Action.RENAME, title=fight.title)
+    with transaction.atomic():
+        _lock_or_fail(Fight, fight.pk)
+        fight.title, fight.title_is_manual = title[:200], True
+        fight.save(update_fields=["title", "title_is_manual"])
+        record_change(fight, user, FightChange.Action.RENAME, title=fight.title)
 
 
 def set_notes(fight: Fight, notes: str, user) -> None:
-    fight.notes = notes
-    fight.save(update_fields=["notes"])
-    record_change(fight, user, FightChange.Action.NOTES)
+    with transaction.atomic():
+        _lock_or_fail(Fight, fight.pk)
+        fight.notes = notes
+        fight.save(update_fields=["notes"])
+        record_change(fight, user, FightChange.Action.NOTES)
 
 
 def set_tags(fight: Fight, tags: list[str], user) -> None:
     clean = sorted({t.strip().lstrip("#")[:50] for t in tags if t.strip().lstrip("#")})
-    fight.tags.set([Tag.objects.get_or_create(name=t)[0] for t in clean])
-    record_change(fight, user, FightChange.Action.TAGS, tags=clean)
+    # Before the transaction: every fight can use a tag, so nobody should have to wait for a new one.
+    chosen = [Tag.objects.get_or_create(name=t)[0] for t in clean]
+    with transaction.atomic():
+        _lock_or_fail(Fight, fight.pk)
+        fight.tags.set(chosen)
+        record_change(fight, user, FightChange.Action.TAGS, tags=clean)
 
 
 def set_system(fight: Fight, system_name: str, user) -> bool:
@@ -285,9 +294,11 @@ def set_system(fight: Fight, system_name: str, user) -> bool:
     system = solar_system_by_name(system_name)
     if system is None:
         return False
-    fight.system, fight.system_source = system, Fight.SystemSource.MANUAL
-    fight.save(update_fields=["system", "system_source"])
-    record_change(fight, user, FightChange.Action.SYSTEM, system=system.name)
+    with transaction.atomic():
+        _lock_or_fail(Fight, fight.pk)
+        fight.system, fight.system_source = system, Fight.SystemSource.MANUAL
+        fight.save(update_fields=["system", "system_source"])
+        record_change(fight, user, FightChange.Action.SYSTEM, system=system.name)
     return True
 
 
@@ -399,9 +410,11 @@ def reset_side(fight: Fight, keys: list[str], user) -> bool:
 
 
 def rename_side(side: Side, name: str, user) -> None:
-    side.name, side.name_is_manual = name[:100], True
-    side.save(update_fields=["name", "name_is_manual"])
-    record_change(side.fight, user, FightChange.Action.SIDE_RENAME, side=side.pk, name=side.name)
+    with transaction.atomic():
+        _lock_or_fail(Fight, side.fight_id)  # a side only goes with its fight
+        side.name, side.name_is_manual = name[:100], True
+        side.save(update_fields=["name", "name_is_manual"])
+        record_change(side.fight, user, FightChange.Action.SIDE_RENAME, side=side.pk, name=side.name)
 
 
 def attribute(fight: Fight, actor_key: str, pilot_key: str, user) -> bool:
@@ -461,6 +474,15 @@ def set_excluded(fight: Fight, log: CombatLog, excluded: bool, reason: str, user
         record_change(fight, user, action, log=log.pk, listener=log.listener_name, reason=reason)
         bump_versions([fight.pk])
     queue_rebuilds([fight.pk], countdown=1)
+
+
+def add_discord_post(fight: Fight, webhook: DiscordWebhook, user) -> DiscordPost:
+    """A post for the task to send."""
+    with transaction.atomic():
+        _lock_or_fail(Fight, fight.pk)
+        post = DiscordPost.objects.create(fight=fight, webhook=webhook, user=user)
+        record_change(fight, user, FightChange.Action.DISCORD, curates=False, webhook=webhook.name)
+    return post
 
 
 def can_delete_log(user, log: CombatLog) -> bool:

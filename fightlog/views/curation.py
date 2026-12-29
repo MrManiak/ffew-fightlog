@@ -12,9 +12,9 @@ from django.views.decorators.http import require_POST
 
 from fightlog.forms import FriendlyEntityForm
 from fightlog.locks import LockBusy
-from fightlog.models import CombatLog, DiscordPost, DiscordWebhook, Engagement, Fight, FightChange, FriendlyEntity, Side
+from fightlog.models import CombatLog, DiscordWebhook, Engagement, Fight, FriendlyEntity, Side
 from fightlog.services import curation, deletion
-from fightlog.services.fights import can_edit, can_view, record_change
+from fightlog.services.fights import can_edit, can_view
 
 CURATOR_PERMS = ("fightlog.basic_access", "fightlog.curate_fights")
 
@@ -171,13 +171,13 @@ def edit(request, fight_id: int, action: str):
 @login_required
 @permission_required("fightlog.post_to_discord")
 @require_POST
+@_gone_is_404
 def discord_post(request, fight_id: int):
     from fightlog.tasks import post_fight_to_discord
 
     fight = get_object_or_404(Fight, pk=fight_id, deleted_at__isnull=True)
     webhook = get_object_or_404(DiscordWebhook, pk=request.POST.get("webhook"), is_enabled=True)
-    post = DiscordPost.objects.create(fight=fight, webhook=webhook, user=request.user)
-    record_change(fight, request.user, FightChange.Action.DISCORD, curates=False, webhook=webhook.name)
+    post = curation.add_discord_post(fight, webhook, request.user)
     post_fight_to_discord.apply_async(args=[post.pk], priority=3)
     messages.info(request, f"Posting to {webhook.name}…")
     return redirect(fight.get_absolute_url())

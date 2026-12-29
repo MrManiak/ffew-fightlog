@@ -17,6 +17,7 @@ The parser is unchanged, and there are no migrations. Existing fights show the n
 
 ### Fixed
 
+- **Server errors when two people were busy with the same fight.** The fight page failed when one of the fight's logs was deleted while the page loaded. A title, notes, tags, a system or a side's name failed to save when the fight was merged into another at that moment, and so did posting it to Discord. The page then says that the fight is gone, as it does for the other edits.
 - When two fights with a system set by hand were merged, the one that stayed lost its system to the other's. It keeps it now, as it does its title.
 - The *Clock* column in the list of logs showed the offset from another fight when a log was in several fights with different offsets.
 - The README, the help page and the documents under `docs/` promised things that the plugin doesn't do, and described some others wrongly. They are corrected, except where the plugin itself has a known fault. What was planned and isn't built is listed under *Not built yet* in the [product spec](docs/product-spec.md) and the [technical plan](docs/technical-plan.md). The entry for 0.1.0 below claimed cap transfers on the timeline and hit quality in the tables, which are new in this version.
