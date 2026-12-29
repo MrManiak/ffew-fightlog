@@ -129,28 +129,30 @@ def fleet_periods(context: list[dict], session_start: int | None) -> list[tuple[
     return periods
 
 
-def system_from_logs(logs: list[CombatLog], start: int, end: int) -> tuple[str | None, bool]:
-    """(system name from the logs' last system line, saw w-space hints)."""
-    names = Counter()
-    wspace = False
-    for log in logs:
-        last_system, last_t = None, None
-        hint_since_system = False
-        for c in sorted(log.context or [], key=lambda c: c["t"]):
+def system_from_logs(engagements) -> tuple[str | None, bool]:
+    """(the system most logs were in, whether one of them may have been in w-space), technical plan §6.
+
+    Each engagement goes by the last system line before it. What comes later says nothing about the fight:
+    a pilot who was podded undocks at home while the others fight on.
+    """
+    votes: dict[tuple[int, str], None] = {}  # (log, system), once each and in order
+    for engagement in engagements:
+        start, end = int(engagement.start_at.timestamp()), int(engagement.end_at.timestamp())
+        system, hint_since_system = None, False
+        for c in sorted(engagement.log.context or [], key=lambda c: c["t"]):
             if c["t"] > end:
                 break
-            if c["kind"] == ContextKind.SYSTEM:
-                last_system, last_t, hint_since_system = c.get("system"), c["t"], False
+            if c["kind"] == ContextKind.SYSTEM and c["t"] <= start:
+                system, hint_since_system = c.get("system"), False
             elif c["kind"] in (ContextKind.WSPACE_HINT, ContextKind.WORMHOLE_HINT):
                 # Wormhole jumps are never logged: after a hint, the last system line may be stale.
-                if last_t is not None or c["t"] >= start - 3600:
+                if system or c["t"] >= start - 3600:
                     hint_since_system = True
         if hint_since_system:
-            wspace = True
-        elif last_system and last_t is not None and last_t <= end:
-            names[last_system] += 1
-    if wspace:
-        return None, True
+            return None, True
+        if system:
+            votes[engagement.log_id, system] = None
+    names = Counter(system for _, system in votes)
     return (names.most_common(1)[0][0] if names else None), False
 
 
@@ -419,7 +421,7 @@ class FightRebuilder:
                 who.owned_ids,
             )
             self._link_victims()
-            self._save_system_and_title(list(used_logs.values()), start, end, sides)
+            self._save_system_and_title([e for e in engagements if e.log_id in used_logs], start, sides)
             self._save_store(store)
             fight.start_at, fight.end_at = _dt(start), _dt(end)
             counted = {actor["key"] for actor in evidence.actors} | who.on_core_kills if active else set()
@@ -627,12 +629,12 @@ class FightRebuilder:
                 link.victim_participant = participant
                 link.save(update_fields=["victim_participant"])
 
-    def _save_system_and_title(self, logs, start, end, sides):
+    def _save_system_and_title(self, engagements, start, sides):
         fight = self.fight
         if fight.system_source not in (Fight.SystemSource.MANUAL, Fight.SystemSource.ZKB):
             system, source, wspace = resolve.solar_system(zkb.system_of_kills(fight)), Fight.SystemSource.ZKB, False
             if system is None:
-                name, wspace = system_from_logs(logs, start, end)
+                name, wspace = system_from_logs(engagements)
                 system, source = resolve.solar_system_by_name(name) if name else None, Fight.SystemSource.LOG
             if system:
                 fight.system, fight.system_source = system, source

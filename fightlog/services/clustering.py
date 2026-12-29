@@ -9,11 +9,14 @@ from fightlog.models import CombatLog, Engagement, Fight
 from .fights import bump_versions, is_kept_when_empty, long_break
 
 
-def _fight_keys(fight: Fight) -> set[str]:
+def _fight_keys(fight: Fight) -> tuple[set[str], set[str]]:
+    """The keys of the pilots in a fight's PvP events, and those of its listeners, who may have only watched."""
     keys: set[str] = set()
-    for actor_keys in fight.engagements.values_list("actor_keys", flat=True):
+    listeners: set[str] = set()
+    for actor_keys, listener in fight.engagements.values_list("actor_keys", "log__listener_name"):
         keys.update(actor_keys or [])
-    return keys
+        listeners.add(f"p:{listener}")
+    return keys, listeners
 
 
 def _overlap(fight: Fight, engagement) -> float:
@@ -34,12 +37,15 @@ def _has_log_near(fight: Fight, engagement, reach: timedelta) -> bool:
 
 
 def _sharing(fights: list[Fight], keys: set[str], listener_key: str) -> list[tuple[int, Fight]]:
-    """(shared pilot count, fight) for each fight that has a pilot in common with an engagement."""
+    """(shared pilot count, fight) for each fight that has a pilot in common with an engagement.
+
+    Somebody who only watched counts too when the other of the two names them.
+    """
     qualifying = []
     for fight in fights:
-        fight_keys = _fight_keys(fight)
+        fight_keys, listeners = _fight_keys(fight)
         shared = len(keys & fight_keys)
-        if shared or listener_key in fight_keys:
+        if shared or listener_key in fight_keys or keys & listeners:
             qualifying.append((shared, fight))
     return qualifying
 
