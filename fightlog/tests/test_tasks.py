@@ -507,6 +507,7 @@ class LeftBehindTest(TestCase):
     def daily(self) -> tuple[list, list]:
         """The options with which it queues logs and rebuilds."""
         with (
+            offline(),
             mock.patch.object(tasks.process_log, "apply_async") as logs,
             mock.patch.object(tasks.rebuild_fight, "apply_async") as rebuilds,
             self.captureOnCommitCallbacks(execute=True),

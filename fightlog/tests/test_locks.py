@@ -1,7 +1,7 @@
 """Two people edit the same fight at the same moment. MariaDB must not have to refuse one of them."""
 
 import threading
-from contextlib import ExitStack
+from contextlib import ExitStack, suppress
 from datetime import timedelta
 from unittest import mock
 
@@ -11,8 +11,20 @@ from django.test import TestCase, TransactionTestCase, skipUnlessDBFeature
 from django.urls import reverse
 
 from fightlog import locks
-from fightlog.models import AttributionOverride, CombatLog, Engagement, Fight, FightChange, LogExclusion
+from fightlog.models import (
+    AttributionOverride,
+    CombatLog,
+    DiscordPost,
+    DiscordWebhook,
+    Engagement,
+    Fight,
+    FightChange,
+    LogExclusion,
+    Side,
+    Tag,
+)
 from fightlog.services import curation, ingest
+from fightlog.services.resolve import solar_system_by_name
 
 from .test_deletion import combat_log
 from .utils import ALL_PERMS, fleet_owner, offline
@@ -75,6 +87,23 @@ class TwoFights:
         else:
             curation.set_side(fight, ["p:Pilot 006"], None, self.user)
 
+    def simple_edits(self, fight: Fight) -> dict:
+        """The edits that change nothing but the fight itself. They have read it already."""
+        fight = Fight.objects.get(pk=fight.pk)
+        side = Side.objects.create(fight=fight, order=0, name="Friendly")
+        webhook = DiscordWebhook.objects.create(name="Ops", url="https://discord.com/api/webhooks/1/token")
+        # A tag or a system that is new gets its row before the lock. These two are not new.
+        Tag.objects.create(name="home")
+        solar_system_by_name("Jita")
+        return {
+            "rename": lambda: curation.rename(fight, "Hole fight", self.user),
+            "notes": lambda: curation.set_notes(fight, "We lost the logi", self.user),
+            "tags": lambda: curation.set_tags(fight, ["home"], self.user),
+            "system": lambda: curation.set_system(fight, "Jita", self.user),
+            "side_rename": lambda: curation.rename_side(side, "WE", self.user),
+            "discord": lambda: curation.add_discord_post(fight, webhook, self.user),
+        }
+
 
 class LockOrderTest(TwoFights, TestCase):
     def setUp(self):
@@ -116,6 +145,11 @@ class LockOrderTest(TwoFights, TestCase):
         ):
             with self.subTest(name):
                 self.assertEqual(self.before_the_first_write(edit), locked)
+
+    def test_the_simple_edits_lock_their_fight_first(self):
+        for name, edit in self.simple_edits(self.early).items():
+            with self.subTest(name):
+                self.assertEqual(self.before_the_first_write(edit), ["Fight"])
 
 
 class TooLateTest(TwoFights, TestCase):
@@ -164,18 +198,49 @@ class TooLateTest(TwoFights, TestCase):
         self.assertFalse(self.attribute(stale))
         self.assertEqual(FightChange.objects.filter(action=FightChange.Action.DELETE_LOG).count(), 2)
 
+    def test_a_fight_merged_away_before_an_edit_is_saved(self):
+        edits = self.simple_edits(self.late)
+        self.assertEqual(self.merge(), self.early)
+        for name, edit in edits.items():
+            with self.subTest(name), self.assertRaises(Fight.DoesNotExist):
+                edit()
+        self.assertEqual(FightChange.objects.get().action, FightChange.Action.MERGE)
+        self.assertFalse(DiscordPost.objects.exists())
+
     def test_the_page_says_that_it_is_gone(self):
         self.client.force_login(self.user)
         engagement = self.single.engagements.get()
-        with mock.patch("fightlog.services.curation._lock", return_value=set()):
+        side = Side.objects.create(fight=self.early, order=0, name="Friendly")
+        webhook = DiscordWebhook.objects.create(name="Ops", url="https://discord.com/api/webhooks/1/token")
+        with (
+            mock.patch("fightlog.services.curation._lock", return_value=set()),
+            mock.patch("fightlog.tasks.post_fight_to_discord.apply_async") as send,
+        ):
             for action, data in (
                 ("exclude", {"log": self.single.pk}),
                 ("move", {"engagement": engagement.pk, "target": self.late.pk}),
+                ("rename", {"title": "Hole fight"}),
+                ("notes", {"notes": "We lost the logi"}),
+                ("tags", {"tags": "home"}),
+                ("system", {"system": "Jita"}),
+                ("side_rename", {"side": side.pk, "name": "WE"}),
             ):
                 with self.subTest(action):
                     response = self.client.post(reverse("fightlog:edit", args=[self.early.pk, action]), data)
                     self.assertEqual(response.status_code, 404)
+            response = self.client.post(reverse("fightlog:discord", args=[self.early.pk]), {"webhook": webhook.pk})
+            self.assertEqual(response.status_code, 404)
+        send.assert_not_called()
         self.assertFalse(FightChange.objects.exists())
+
+    def test_a_log_deleted_while_the_page_of_its_fight_loads(self):
+        """The page has read the log's stretches, and must not go back to the database for them."""
+        self.client.force_login(self.user)
+        with mock.patch.object(Engagement, "refresh_from_db", side_effect=Engagement.DoesNotExist):
+            response = self.client.get(reverse("fightlog:fight", args=[self.early.pk]))
+        for log in (self.both, self.single):
+            engagement = log.engagements.get(fight=self.early)
+            self.assertContains(response, f'<option value="{engagement.pk}">{log.listener_name} ')
 
 
 @skipUnlessDBFeature("has_select_for_update")
@@ -258,6 +323,35 @@ class SimultaneousEditTest(TwoFights, TransactionTestCase):
     def test_merge_and_attribute(self):
         self.at_once(self.merge, lambda: self.attribute(self.both))
         self.assertEqual(AttributionOverride.objects.get().fight, Fight.objects.get())
+
+    def test_merge_and_simple_edits(self):
+        """Whoever is first: an edit is saved with its history or not at all."""
+        for name in ("rename", "notes", "tags", "system", "side_rename", "discord"):
+            with self.subTest(name):
+                Fight.objects.all().delete()
+                CombatLog.objects.all().delete()
+                DiscordWebhook.objects.all().delete()
+                Tag.objects.all().delete()
+                self.both, self.single = self.upload(1, EARLY, LATE), self.upload(6, EARLY)
+                self.early, self.late = Fight.objects.order_by("start_at")
+                edit = self.simple_edits(self.late)[name]
+
+                def unless_gone(edit=edit):
+                    with suppress(Fight.DoesNotExist):
+                        edit()
+
+                self.at_once(self.merge, unless_gone)
+                fight = Fight.objects.get()
+                saved = {
+                    "rename": fight.title == "Hole fight",
+                    "notes": "We lost the logi" in fight.notes,
+                    "tags": fight.tags.exists(),
+                    "system": fight.system_source == Fight.SystemSource.MANUAL,
+                    "discord": fight.discord_posts.exists(),
+                }
+                changes = fight.changes.exclude(action=FightChange.Action.MERGE)
+                if name in saved:  # a merge keeps no names of sides
+                    self.assertEqual(changes.count(), saved[name])
 
     def test_delete_and_delete(self):
         self.at_once(lambda: self.delete_log(self.both), lambda: self.delete_log(self.single))

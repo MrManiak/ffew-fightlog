@@ -234,8 +234,8 @@ def fight_detail(request, fight_id: int):
         ),
         "engagements": (
             fight.engagements.select_related("log")
-            .only("start_at", "end_at", "log__listener_name")
-            .order_by("start_at")
+            # Without the fight, Django asks for it once per stretch, which fails if the log has just been deleted.
+            .only("fight", "start_at", "end_at", "log__listener_name").order_by("start_at")
         ),
         "settings": {"analysis_cache": app_settings.FIGHTLOG_ANALYSIS_CACHE_SECONDS},
         "retention": retention_label(),
