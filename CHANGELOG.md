@@ -4,9 +4,13 @@ All notable changes to this project are documented here. The format follows [Kee
 
 Entries say when the **parser** changed. After upgrading to such a version, run `python manage.py fightlog_reparse` (see [install.md](docs/install.md#upgrading)).
 
-## [Unreleased]
+## [0.5.0] - 2026-12-29
 
-The parser is unchanged, and there are no migrations. Existing fights show the new figures without a rebuild.
+The fight page shows how well shots hit, cap transfers on the timeline and totals for each side, and curators can delete a log there. Fights get the right system more often, and two people who are busy with the same fight no longer get error pages. The type catalog is unchanged: SDE build 3857798 is still the newest.
+
+The parser is unchanged since 0.4.0, and there are no migrations. Existing fights show the new figures without a rebuild. To correct the system of existing fights, run `python manage.py fightlog_rebuild` once.
+
+If you upgrade from 0.3.0 or older, the notes for 0.4.0 below apply too. `fightlog_reparse` also rebuilds the fights then.
 
 ### Added
 
@@ -241,6 +245,7 @@ Every release:
 4. Bump `__version__` in `fightlog/__init__.py` and date the section above. Like every change, this reaches `master` through a pull request whose `ci-passed` check is green; `master` takes no direct pushes.
 5. Tag `vX.Y.Z` on `master`. CI publishes the tag to PyPI through trusted publishing.
 
+[0.5.0]: https://github.com/MrManiak/ffew-fightlog/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/MrManiak/ffew-fightlog/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/MrManiak/ffew-fightlog/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/MrManiak/ffew-fightlog/compare/v0.1.0...v0.2.0
